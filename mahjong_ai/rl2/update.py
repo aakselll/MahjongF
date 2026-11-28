@@ -41,11 +41,14 @@ def ref_logprobs(policy, obs, mask, device, chunk=512):
 
 
 @torch.no_grad()
-def measure(policy, batch, device, chunk=512):
+def measure(policy, batch, device, chunk=512, max_n=None):
     """KL(pi||SL), accord top-1 avec le SL et entropie sur les états du batch
     (policy COURANTE, sans gradient)."""
     obs = torch.as_tensor(batch['obs'])
     mask = torch.as_tensor(batch['mask'])
+    if max_n and len(obs) > max_n:           # sous-échantillon : métriques seules
+        idx = torch.randperm(len(obs))[:max_n]
+        obs, mask = obs[idx], mask[idx]
     kls, agree, ent = [], [], []
     for s in range(0, len(obs), chunk):
         x = obs[s:s + chunk].to(device, torch.float32)

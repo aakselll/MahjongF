@@ -1,0 +1,15 @@
+# Core ML and dataset dependencies
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+numpy==2.5.3
+zstandard==0.25.0
+mahjong==2.0.0
+huggingface_hub==1.33.0
+pyarrow==25.0.1
+
+# RL worker and diagnostics
+psutil==7.2.2
+
+# Live-sniffer mode
+mitmproxy==12.2.3
+protobuf==7.36.2

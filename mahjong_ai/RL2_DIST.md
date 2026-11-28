@@ -63,7 +63,7 @@ Il suffit du **code** et des mêmes paquets Python que votre PC :
 
 1. Copiez le dossier `mahjong_ai/` de votre PC (sans `checkpoints/`) sur la
    machine, plutôt qu'un `git clone` : vous aurez exactement vos patches.
-2. `pip freeze > req.txt` sur votre PC, puis `pip install -r req.txt` sur le worker
+2. `pip freeze >  ` sur votre PC, puis `pip install -r req.txt` sur le worker
    (PyTorch avec CUDA si la VM a un GPU).
 3. Même version mineure de Python que le learner si possible (ex. 3.12 partout).
 

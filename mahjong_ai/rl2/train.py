@@ -82,6 +82,10 @@ def build_parser():
                         "s'effondre puis remonte en dents de scie)")
     p.add_argument('--beta-factor', type=float, default=2.0,
                    help="facteur multiplicatif d'adaptation de beta")
+    p.add_argument('--measure-max', type=int, default=4096,
+                   help="nb d'états max pour les métriques klSL/agree/H "
+                        "(sous-échantillon : évite un forward complet sur "
+                        "tout le batch, coûteux avec de gros batchs)")
     p.add_argument('--ent-coef', type=float, default=0.0)
     p.add_argument('--grad-clip', type=float, default=0.5)
     # évaluation / garde-fou
@@ -187,7 +191,9 @@ def _train(args, ctx):
         eps = col.play(args.games_per_update, args.learner_seats,
                        mode='train')
         t_col = time.time() - tc0
+        tb0 = time.time()
         batch = adv.build(eps)
+        t_build = time.time() - tb0
         if batch is None:
             continue
         tu0 = time.time()
@@ -198,7 +204,9 @@ def _train(args, ctx):
         if hub is not None:
             col.sync(policy)           # publie les nouveaux poids aux workers
         t_upd = time.time() - tu0
-        ms = measure(policy, batch, dev)
+        tm0 = time.time()
+        ms = measure(policy, batch, dev, max_n=args.measure_max)
+        t_meas = time.time() - tm0
         # --- KL cible vers le SL : beta s'adapte ---
         if ms['kl_ref'] > 1.5 * args.kl_target:
             beta = min(beta * args.beta_factor, 100.0)
@@ -212,7 +220,8 @@ def _train(args, ctx):
               f"clip={m['clip']:.2f} gn={m['gnorm']:.2f} "
               f"steps={m['n_steps']}{'*' if m['early_stop'] else ''} "
               f"beta={beta:.3g} drift={policy.weight_drift():.2e} "
-              f"[collecte {t_col:.0f}s | update {t_upd:.0f}s"
+              f"[collecte {t_col:.0f}s | build {t_build:.1f}s | update {t_upd:.0f}s "
+              f"| mesure {t_meas:.1f}s"
               f"{f' | workers {hub.n_workers()}' if hub else ''}] "
               f"[{time.time()-t0:.0f}s]", flush=True)
 
