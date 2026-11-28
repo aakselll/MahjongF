@@ -1,0 +1,58 @@
+"""Évaluation APPARIÉE contre le SL de départ.
+
+Le moteur n'utilise son RNG que pour la donne (mélange du mur) : à graine et
+siège égaux, le candidat et le SL jouent EXACTEMENT les mêmes donnes (dans le
+même ordre) contre les mêmes adversaires SL déterministes. La différence de
+rang partie par partie annule l'essentiel de la chance : c'est un test
+contrôlé, pas deux moyennes bruitées comparées à l'œil. Tant que le candidat
+est proche du SL, une grande part des parties est IDENTIQUE (différence
+exactement 0), ce qui réduit encore la variance.
+
+delta_rank > 0  <=>  le candidat finit mieux que le SL (rang moyen plus bas).
+"""
+import numpy as np
+
+from mahjong_ai.training.game_env import RANK_REWARDS
+
+
+def _ranks(eps):
+    return np.array([e['final_rank'][e['learners'][0]] for e in eps],
+                    dtype=np.float64)
+
+
+def paired_eval(collector, n_games, seed_base, cache=None):
+    """Candidat (policy) vs SL (ref) sur les mêmes graines/sièges.
+
+    cache : dict facultatif {(seed, seat): rang SL} pour ne pas rejouer la
+    référence si on réutilise des graines.
+    """
+    n = (n_games // 4) * 4 or 4
+    seeds = [seed_base + i // 4 for i in range(n)]       # 4 sièges / graine
+    seats = [i % 4 for i in range(n)]
+    cand = collector.play(n, mode='eval', learner_net='policy',
+                          seeds=seeds, seats=seats)
+    keys = list(zip(seeds, seats))
+    if cache is not None and all(k in cache for k in keys):
+        base_rank = np.array([cache[k] for k in keys])
+        base_scores = None
+    else:
+        base = collector.play(n, mode='eval', learner_net='ref',
+                              seeds=seeds, seats=seats)
+        base_rank = _ranks(base)
+        base_scores = [b['final_scores'] for b in base]
+        if cache is not None:
+            for k, r in zip(keys, base_rank):
+                cache[k] = float(r)
+    cand_rank = _ranks(cand)
+    diff = base_rank - cand_rank                      # > 0 : mieux que le SL
+    pts = np.array([RANK_REWARDS[int(b)] - RANK_REWARDS[int(c)]
+                    for b, c in zip(base_rank, cand_rank)])
+    ident = None
+    if base_scores is not None:
+        ident = float(np.mean([bs == c['final_scores']
+                               for bs, c in zip(base_scores, cand)]))
+    se = float(diff.std(ddof=1) / np.sqrt(n)) if n > 1 else float('inf')
+    return {'n': n, 'rank_cand': float(cand_rank.mean()),
+            'rank_sl': float(base_rank.mean()),
+            'delta_rank': float(diff.mean()), 'se': se,
+            'delta_pts': float(-pts.mean()), 'identical': ident}

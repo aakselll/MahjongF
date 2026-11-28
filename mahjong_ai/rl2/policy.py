@@ -1,0 +1,179 @@
+"""Policy de fine-tuning : le modèle SL discard, sans aucun canal en plus.
+
+Choix de conception (cf. RL2.md, "pourquoi l'ancien RL divergeait") :
+
+* MÊME architecture et MÊMES 279 canaux d'entrée que le SL -> au pas 0 la
+  policy est EXACTEMENT le SL (KL = 0, accord top-1 = 100 %). Pas de canaux
+  oracle dans la policy (le guidage oracle injectait du bruit dès le pas 0 et
+  créait un décalage de distribution train/déploiement).
+* BatchNorm TOUJOURS en mode eval : les statistiques ne bougent jamais, la
+  policy qui joue est exactement celle qu'on optimise.
+* Seuls les `train_blocks` derniers blocs résiduels + la tête sont entraînés ;
+  le reste du tronc est gelé. Moins de paramètres libres = moins de dérive
+  aléatoire accumulée par un gradient très bruité.
+* `ref` : copie gelée du SL de départ (ancre KL + métriques d'accord).
+* Température T : la policy EST softmax(logits / T). On échantillonne, on
+  optimise et on mesure la KL sur cette même distribution ; au déploiement on
+  fait argmax (indépendant de T).
+"""
+import copy
+
+import torch
+import torch.nn.functional as F
+
+from mahjong_ai.agents.suphx_cnn import (
+    build_model, adapt_in_channels, N_CHANNELS,
+)
+
+NEG = -1e4          # logit des actions illégales (fini : pas de NaN en KL)
+
+
+def load_state_any(path, device='cpu'):
+    """Charge un checkpoint SL ('model_state_dict') ou RL ('policy') et
+    renvoie (state_dict 279 canaux, config)."""
+    ck = torch.load(path, map_location=device, weights_only=False)
+    cfg = dict(ck.get('config', {})) if isinstance(ck, dict) else {}
+    if 'model_state_dict' in ck:
+        sd = dict(ck['model_state_dict'])
+    elif 'policy' in ck:
+        sd = dict(ck['policy'])
+    else:
+        raise SystemExit(f"checkpoint inconnu {path}: clés {list(ck)}")
+    key = 'trunk.input_conv.weight'
+    if key in sd and sd[key].shape[1] != N_CHANNELS:
+        sd[key] = adapt_in_channels(sd[key], N_CHANNELS)
+    return sd, cfg, ck
+
+
+def masked_logits(logits, mask, temperature=1.0):
+    return logits / temperature + (mask - 1.0) * (-NEG)
+
+
+class RLPolicy:
+    def __init__(self, sl_path, device='cpu', train_blocks=3,
+                 temperature=1.0, init_from=None):
+        sd, cfg, ck = load_state_any(sl_path, device)
+        self.arch = {'channels': cfg.get('channels', 256),
+                     'n_blocks': cfg.get('n_blocks', 16)}
+        self.device = device
+        self.temperature = float(temperature)
+        self.val_acc = ck.get('val_acc', None)
+
+        self.net = build_model('discard', in_channels=N_CHANNELS,
+                               **self.arch).to(device)
+        self.net.load_state_dict(sd)
+        self.ref = copy.deepcopy(self.net)
+        for p in self.ref.parameters():
+            p.requires_grad = False
+        self.ref.eval()
+
+        if init_from is not None:               # reprise d'un run rl2
+            sd2, _, _ = load_state_any(init_from, device)
+            self.net.load_state_dict(sd2)
+
+        self.train_blocks = int(train_blocks)
+        self._set_trainable()
+        self.net.eval()
+
+    # -- gel partiel ----------------------------------------------------- #
+    def _set_trainable(self):
+        n = len(self.net.trunk.blocks)
+        k = n if self.train_blocks < 0 else min(self.train_blocks, n)
+        self.first_trainable = n - k
+        for p in self.net.parameters():
+            p.requires_grad = False
+        for b in self.net.trunk.blocks[self.first_trainable:]:
+            for p in b.parameters():
+                p.requires_grad = True
+        for p in self.net.head.parameters():
+            p.requires_grad = True
+        if k == n:                                # tronc entier
+            for m in (self.net.trunk.input_conv, self.net.trunk.bn_in):
+                for p in m.parameters():
+                    p.requires_grad = True
+
+    def trainable_parameters(self):
+        return [p for p in self.net.parameters() if p.requires_grad]
+
+    def n_trainable(self):
+        return sum(p.numel() for p in self.trainable_parameters())
+
+    def eval(self):          # BN figée quoi qu'il arrive
+        self.net.eval()
+        self.ref.eval()
+
+    # -- forwards --------------------------------------------------------- #
+    @torch.no_grad()
+    def prefix(self, x):
+        """Partie gelée du tronc -> activations (B, C, 34, 1)."""
+        t = self.net.trunk
+        x = x.unsqueeze(-1) if x.dim() == 3 else x
+        h = t.relu(t.bn_in(t.input_conv(x)))
+        for b in t.blocks[:self.first_trainable]:
+            h = b(h)
+        return h
+
+    def suffix(self, h):
+        """Partie entraînable -> logits bruts (B, 34)."""
+        t = self.net.trunk
+        for b in t.blocks[self.first_trainable:]:
+            h = b(h)
+        return self.net.head(h)
+
+    def logits(self, x):
+        if self.first_trainable == 0 and self.train_blocks < 0:
+            return self.net(x)                    # tronc entier entraînable
+        return self.suffix(self.prefix(x))
+
+    @torch.no_grad()
+    def logits_nograd(self, x):
+        return self.net(x)
+
+    @torch.no_grad()
+    def ref_logits(self, x):
+        return self.ref(x)
+
+    def log_probs(self, x, mask):
+        """log pi(.|s) sur les actions légales (illégales ~ NEG)."""
+        return F.log_softmax(masked_logits(self.logits(x), mask,
+                                           self.temperature), dim=-1)
+
+    # -- distance au SL --------------------------------------------------- #
+    def weight_drift(self):
+        """Norme relative ||theta - theta_SL|| / ||theta_SL|| (params
+        entraînables) : indicateur direct de dérive en espace des poids."""
+        num, den = 0.0, 0.0
+        with torch.no_grad():
+            for (n, p), (_, q) in zip(self.net.named_parameters(),
+                                      self.ref.named_parameters()):
+                if p.requires_grad:
+                    num += float(((p - q) ** 2).sum())
+                    den += float((q ** 2).sum())
+        return (num / max(den, 1e-12)) ** 0.5
+
+    # -- IO ---------------------------------------------------------------- #
+    def state_dict(self):
+        return {k: v.detach().cpu().clone()
+                for k, v in self.net.state_dict().items()}
+
+    def load_state_dict(self, sd):
+        self.net.load_state_dict(sd)
+        self.net.eval()
+
+    def save(self, path, **extra):
+        import os
+        sd = self.state_dict()
+        ck = {'policy': sd, 'model_state_dict': sd, 'head_type': 'discard',
+              'config': {'channels': self.arch['channels'],
+                         'n_blocks': self.arch['n_blocks'],
+                         'in_channels': N_CHANNELS},
+              'rl2': True}
+        ck.update(extra)
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        torch.save(ck, path)
+
+
+def exact_kl(logp_p, logp_q):
+    """KL(p || q) exact par état, sur les 34 actions (p, q = log-probs)."""
+    p = logp_p.exp()
+    return (p * (logp_p - logp_q)).sum(dim=-1)

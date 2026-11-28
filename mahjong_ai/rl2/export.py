@@ -1,0 +1,38 @@
+"""Export d'un checkpoint rl2 au format "dossier SL" (discard.pt + têtes).
+
+La policy rl2 a déjà les 279 canaux du SL : l'export est une simple copie
+(aucune adaptation de canaux, contrairement à l'ancien pipeline à 283 canaux).
+"""
+import argparse
+import os
+import shutil
+
+import torch
+
+from mahjong_ai.agents.suphx_cnn import N_CHANNELS
+
+
+def export(ckpt, out_dir, sl_frozen_dir=None):
+    ck = torch.load(ckpt, map_location='cpu', weights_only=False)
+    sd = ck.get('model_state_dict') or ck['policy']
+    cfg = dict(ck.get('config', {}))
+    cfg.setdefault('in_channels', N_CHANNELS)
+    os.makedirs(out_dir, exist_ok=True)
+    torch.save({'model_state_dict': sd, 'head_type': 'discard',
+                'config': cfg, 'rl2_step': ck.get('step')},
+               os.path.join(out_dir, 'discard.pt'))
+    if sl_frozen_dir:
+        for h in ('riichi', 'chow', 'pong', 'kong'):
+            src = os.path.join(sl_frozen_dir, f'{h}.pt')
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(out_dir, f'{h}.pt'))
+    print(f"[export] -> {out_dir}/discard.pt", flush=True)
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('--checkpoint', required=True)
+    p.add_argument('--out-dir', required=True)
+    p.add_argument('--sl-frozen', default=None)
+    a = p.parse_args()
+    export(a.checkpoint, a.out_dir, a.sl_frozen)

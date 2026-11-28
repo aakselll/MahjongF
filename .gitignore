@@ -1,3 +1,7 @@
 data
 checkpoints
 cache
+run.bat
+*.pyc
+*.patch
+*.pt
