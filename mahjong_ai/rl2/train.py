@@ -24,7 +24,8 @@ import torch
 
 from mahjong_ai.rl2.policy import RLPolicy
 from mahjong_ai.rl2.collector import (
-    Collector, load_heads, load_grp, load_discard_net)
+    Collector, load_heads, load_grp, load_discard_net, load_danger_head,
+    payoff_summary)
 from mahjong_ai.rl2.advantage import AdvantageEstimator
 from mahjong_ai.rl2.update import ppo_update, measure
 from mahjong_ai.rl2.evaluate import paired_eval
@@ -65,6 +66,43 @@ def build_parser():
     p.add_argument('--rho', type=float, default=0.0,
                    help="escompte des manches futures (0 = manche seule)")
     p.add_argument('--no-baseline', action='store_true')
+    # [T3] PFSP : priorisation des adversaires du pool
+    p.add_argument('--pfsp-frac', type=float, default=0.7,
+                   help="part du tirage d'adversaires pondérée par f_var = "
+                        "p(1-p) (le reste uniforme pour la couverture ; 0 = "
+                        "tirage uniforme historique)")
+    p.add_argument('--opp-window', type=int, default=2000,
+                   help="fenêtre glissante de résultats par adversaire pour "
+                        "le taux de victoire PFSP")
+    # [T1] control variate apparié (duplicate)
+    p.add_argument('--ctrl-frac', type=float, default=0.0,
+                   help="fraction des parties d'entraînement REJOUÉE par le "
+                        "SL de départ sur les mêmes donnes (control variate "
+                        "sur les avantages ; 0 = off ; 0.25-0.5 conseillé ; "
+                        "surcoût de collecte ~frac)")
+    p.add_argument('--ctrl-momentum', type=float, default=0.9,
+                   help="EWMA de beta et E[G_sl] du control variate")
+    # [T2] tête de danger comme feature de baseline (optionnel)
+    p.add_argument('--danger-head', default=None,
+                   help="checkpoint danger_head CALIBRÉ (clé 'calib') : ajoute "
+                        "p(deal-in) max/moyenne sur tuiles légales aux "
+                        "features de la baseline (+ forward sur le tronc SL "
+                        "par décision collectée)")
+    p.add_argument('--allow-raw-danger', action='store_true',
+                   help="accepter une tête danger SANS calibration (déconseillé)")
+    # [T5] relâchement progressif de la région de confiance
+    p.add_argument('--kl-target-max', type=float, default=0.0,
+                   help="plafond de kl-target pour l'auto-relaxation (0 = "
+                        "off) : après --kl-relax-streak évaluations positives "
+                        "consécutives, kl-target double jusqu'à ce plafond")
+    p.add_argument('--kl-relax-streak', type=int, default=3)
+    p.add_argument('--lr-decay', type=float, default=0.5,
+                   help="facteur de décroissance du lr (type Suphx fin de run)")
+    p.add_argument('--lr-decay-updates', type=int, default=0,
+                   help="applique --lr-decay toutes les N updates (0 = off)")
+    p.add_argument('--measure-gns', action='store_true',
+                   help="estime la taille de batch utile (gradient noise "
+                        "scale) sur le premier epoch de chaque update")
     # optimisation / région de confiance
     p.add_argument('--train-blocks', type=int, default=3,
                    help="derniers blocs résiduels entraînés (-1 = tout)")
@@ -114,6 +152,39 @@ def _rank_of_learners(eps):
                           for e in eps for s in e['learners']]))
 
 
+def _control_replays(col, eps, frac, learner_seats, seed):
+    """[T1] Rejoue une fraction des parties d'entraînement avec le SL de
+    départ (argmax) sur les MÊMES graines / sièges / adversaires du pool et
+    attache les retours de manche du SL à chaque épisode (ctrl_rewards).
+    G_sl ne dépend d'aucune action du candidat -> control variate non
+    biaisé. En local, les adversaires du pool sont reproduits à
+    l'identique (opp_map) ; en distribué, le replay est approché avec les
+    adversaires SL (le protocole hub ne route pas les adversaires)."""
+    if frac <= 0 or not eps:
+        return 0.0
+    rng_c = np.random.RandomState(seed * 100003 + 17)
+    k = int(round(frac * len(eps)))
+    if k <= 0:
+        return 0.0
+    sel = [eps[i] for i in rng_c.choice(len(eps), size=k, replace=False)]
+    t0 = time.time()
+    replays = col.play(
+        len(sel), learner_seats, mode='eval', learner_net='ref',
+        seeds=[e['seed'] for e in sel],
+        seats=[list(e['learners']) for e in sel],
+        opp_map=[e.get('opps') or {} for e in sel],
+        keep_rounds=True)      # distribué : garder G_sl par manche
+    by_seed = {r['seed']: r for r in replays}
+    n_att = 0
+    for e in sel:
+        r = by_seed.get(e['seed'])
+        if r is None:
+            continue
+        e['ctrl_rewards'] = dict(r['round_rewards'])
+        n_att += 1
+    return time.time() - t0
+
+
 def train(args):
     ctx = {}
     try:
@@ -136,7 +207,8 @@ def _train(args, ctx):
     if args.opponent_discard and args.learner_seats >= 4:
         raise SystemExit("--opponent-discard exige --learner-seats < 4 "
                          "(avec 4 sièges appris il n'y a pas d'adversaire)")
-    adv = AdvantageEstimator(rho=args.rho, use_baseline=not args.no_baseline)
+    adv = AdvantageEstimator(rho=args.rho, use_baseline=not args.no_baseline,
+                             ctrl_momentum=args.ctrl_momentum)
     hub, procs = None, []
     if args.serve:
         opp = args.opponent_discard or []
@@ -173,6 +245,11 @@ def _train(args, ctx):
                   f"{args.opponent_discard}"
                   f"{' + SL de départ' if args.opp_include_sl else ''}",
                   flush=True)
+        col.pfsp_frac = args.pfsp_frac          # [T3]
+        col.opp_window = args.opp_window
+        if args.danger_head:                    # [T2]
+            col.danger_head = load_danger_head(args.danger_head, policy, dev,
+                                               allow_raw=args.allow_raw_danger)
 
     def new_opt(lr):
         return torch.optim.Adam(policy.trainable_parameters(), lr=lr)
@@ -180,13 +257,20 @@ def _train(args, ctx):
     lr = args.lr
     opt = new_opt(lr)
     beta = args.beta_ref
+    kl_target = float(args.kl_target)           # [T5] mutable (auto-relaxation)
+    pos_streak = 0
+    stop0_streak = 0
+    opp_names = ([os.path.basename(pth)
+                  for pth in (args.opponent_discard or [])]
+                 + (['SL'] if args.opp_include_sl else []))
     best_sd = policy.state_dict()
     best_delta = 0.0
     strikes = 0
     cache = {}
     print(f"[rl2] dev={dev} params entraînables={policy.n_trainable():,} "
           f"(blocs {policy.first_trainable}..{policy.arch['n_blocks']-1}+tête) "
-          f"lr={lr:g} T={args.temperature} reward={col.reward_mode}",
+          f"lr={lr:g} T={args.temperature} reward={col.reward_mode} "
+          f"pfsp={args.pfsp_frac:g} ctrl={args.ctrl_frac:g}",
           flush=True)
 
     t0 = time.time()
@@ -195,6 +279,8 @@ def _train(args, ctx):
         eps = col.play(args.games_per_update, args.learner_seats,
                        mode='train')
         t_col = time.time() - tc0
+        t_ctrl = _control_replays(col, eps, args.ctrl_frac,
+                                  args.learner_seats, args.seed + upd)
         tb0 = time.time()
         batch = adv.build(eps)
         t_build = time.time() - tb0
@@ -204,7 +290,8 @@ def _train(args, ctx):
         m = ppo_update(policy, opt, batch, dev, epochs=args.epochs,
                        minibatch=args.minibatch, clip_eps=args.clip_eps,
                        target_kl=args.target_kl, beta_ref=beta,
-                       ent_coef=args.ent_coef, grad_clip=args.grad_clip)
+                       ent_coef=args.ent_coef, grad_clip=args.grad_clip,
+                       measure_gns=args.measure_gns)
         if hub is not None:
             col.sync(policy)           # publie les nouveaux poids aux workers
         t_upd = time.time() - tu0
@@ -212,22 +299,47 @@ def _train(args, ctx):
         ms = measure(policy, batch, dev, max_n=args.measure_max)
         t_meas = time.time() - tm0
         # --- KL cible vers le SL : beta s'adapte ---
-        if ms['kl_ref'] > 1.5 * args.kl_target:
+        if ms['kl_ref'] > 1.5 * kl_target:
             beta = min(beta * args.beta_factor, 100.0)
-        elif ms['kl_ref'] < args.kl_target / 1.5:
+        elif ms['kl_ref'] < kl_target / 1.5:
             beta = max(beta / args.beta_factor, args.beta_min)
+        # --- [T5] décroissance programmée du lr ---
+        if args.lr_decay_updates and upd % args.lr_decay_updates == 0:
+            lr *= args.lr_decay
+            for g_ in opt.param_groups:
+                g_['lr'] = lr
+            print(f"[lr] décroissance programmée -> lr={lr:g}", flush=True)
         i = batch['info']
+        gns_s = (f" gns={m['gns']:.3g}({m['gns_n']})"
+                 if 'gns' in m else '')
+        ctrl_s = (f" evC={i['ev_ctrl']:+.3f} bC={i['ctrl_beta']:.2f}"
+                  f" nC={i['n_ctrl']}"
+                  if i.get('n_ctrl') else '')
         print(f"[upd {upd:4d}] n={i['n']} rk={_rank_of_learners(eps):.2f} "
-              f"G.sd={i['g_std']:.2f} ev={i['ev']:+.3f}({i['baseline']}) "
+              f"G.sd={i['g_std']:.2f} ev={i['ev']:+.3f}({i['baseline']})"
+              f"{ctrl_s} "
               f"klold={m['kl_old']:.4f} klSL={ms['kl_ref']:.4f} "
               f"agree={ms['sl_agree']:.3f} H={ms['entropy']:.3f} "
               f"clip={m['clip']:.2f} gn={m['gnorm']:.2f} "
               f"steps={m['n_steps']}{'*' if m['early_stop'] else ''} "
-              f"beta={beta:.3g} drift={policy.weight_drift():.2e} "
-              f"[collecte {t_col:.0f}s | build {t_build:.1f}s | update {t_upd:.0f}s "
+              f"beta={beta:.3g} drift={policy.weight_drift():.2e}"
+              f"{gns_s} "
+              f"[collecte {t_col:.0f}s"
+              f"{f' | ctrl {t_ctrl:.0f}s' if t_ctrl else ''}"
+              f" | build {t_build:.1f}s | update {t_upd:.0f}s "
               f"| mesure {t_meas:.1f}s"
               f"{f' | workers {hub.n_workers()}' if hub else ''}] "
               f"[{time.time()-t0:.0f}s]", flush=True)
+        # --- [T10] indicateur : early-stop systématique dès le 1er epoch ---
+        if m['early_stop'] and m.get('n_epochs', 2) == 1:
+            stop0_streak += 1
+            if stop0_streak == 20:
+                print("[CONSEIL] early-stop au 1er epoch sur 20 updates "
+                      "consécutifs : la cible KL est le goulot, pas le lr "
+                      "(T5 : monter --kl-target ou armer --kl-target-max)",
+                      flush=True)
+        else:
+            stop0_streak = 0
 
         if args.save_every and upd % args.save_every == 0:
             policy.save(os.path.join(args.output_dir, 'latest.pt'), step=upd)
@@ -240,6 +352,23 @@ def _train(args, ctx):
                   f"SL={ev['rank_sl']:.3f}  delta={d:+.3f}+-{se:.3f} "
                   f"(pts {ev['delta_pts']:+.2f}) "
                   f"identiques={ev['identical']}", flush=True)
+            # [T3 instrumentation] matrice de payoff par adversaire du pool
+            for ln in payoff_summary(eps, opp_names):
+                print(f"  [PAYOFF] {ln}", flush=True)
+            # [T5] auto-relaxation : N évals positives consécutives ->
+            # kl-target double (plafonnée) ; une seule molette à la fois
+            if d > 0:
+                pos_streak += 1
+            else:
+                pos_streak = 0
+            if (args.kl_target_max > 0
+                    and pos_streak >= args.kl_relax_streak
+                    and kl_target < args.kl_target_max):
+                kl_target = min(kl_target * 2.0, args.kl_target_max)
+                pos_streak = 0
+                print(f"[T5] {args.kl_relax_streak} évals positives "
+                      f"consécutives -> kl-target={kl_target:g} "
+                      f"(région de confiance élargie)", flush=True)
             policy.save(os.path.join(args.output_dir, 'latest.pt'), step=upd)
             if significantly_worse(d, se, args.rollback_sigma):
                 strikes += 1

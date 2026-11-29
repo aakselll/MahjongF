@@ -333,6 +333,122 @@ def t13_train_with_pool(d, tmp):
     print("    OK")
 
 
+def _mk_opponent(d, tmp, i):
+    from mahjong_ai.rl2.collector import load_discard_net
+    torch.manual_seed(10 + i)
+    m = build_model('discard', channels=CH, n_blocks=NB,
+                    in_channels=N_CHANNELS)
+    pth = os.path.join(tmp, f'pfsp_opp{i}.pt')
+    torch.save({'model_state_dict': m.state_dict(),
+                'config': {'channels': CH, 'n_blocks': NB}}, pth)
+    return load_discard_net(pth)
+
+
+def t14_pfsp(d, tmp):
+    print("\n== T14 : PFSP + matrice de payoff (T3) ==")
+    from mahjong_ai.rl2.collector import payoff_summary
+    pol, col = mk(d, blocks=1, n_envs=4)
+    col.opp_pool = [_mk_opponent(d, tmp, i) for i in range(3)]
+    eps = col.play(6, 1, mode='train')
+    assert col.opp_stats, "aucune stat PFSP enregistrée"
+    for e in eps:
+        assert set(e['opps'].values()) <= {0, 1, 2}
+        assert set(e['opps'].keys()).isdisjoint(set(e['learners']))
+    # un adversaire maîtrisé (p->1) ou toujours perdant (p->0) doit être
+    # moins tiré qu'un adversaire inconnu (prior p=0.5, poids max)
+    col.opp_stats[0].extend([1.0] * 400)
+    col.opp_stats[1].extend([0.0] * 400)
+    w = [col._opp_weight(i) for i in range(3)]
+    assert w[2] > w[0] and w[2] > w[1], w
+    print(f"    poids f_var : maîtrisé={w[0]:.4f} perdant={w[1]:.4f} "
+          f"neuf={w[2]:.4f}")
+    lines = payoff_summary(eps, ['a', 'b', 'c'])
+    assert lines and all('win=' in ln for ln in lines)
+    print("    " + " | ".join(lines))
+    print("    OK")
+
+
+def t15_control_variate(d):
+    print("\n== T15 : control variate apparié (T1) ==")
+    rng = np.random.RandomState(0)
+    # (a) unitaire : G == C (corrélation parfaite) -> variance résiduelle 0
+    est = AdvantageEstimator()
+    G1 = rng.randn(2000).astype(np.float32) * 5
+    C1 = G1 + rng.randn(2000).astype(np.float32) * 2
+    mask1 = np.ones(2000, bool)
+    est._apply_ctrl(G1, C1, mask1)               # pose les stats
+    assert est.ctrl_beta is not None and 0.0 < est.ctrl_beta < 2.0
+    G2 = rng.randn(2000).astype(np.float32) * 5
+    _, ev_ctrl, n_ctrl = est._apply_ctrl(G2, G2.copy(), np.ones(2000, bool))
+    assert n_ctrl == 2000 and ev_ctrl > 0.95, (n_ctrl, ev_ctrl)
+    print(f"    unitaire : beta={est.ctrl_beta:.3f} "
+          f"ev_ctrl (corr. parfaite)={ev_ctrl:.3f}")
+    # (b) intégration : replays réels du SL sur les mêmes donnes
+    pol, col = mk(d, blocks=1)
+    eps = col.play(6, 1, mode='train')
+    replays = col.play(len(eps), 1, mode='eval', learner_net='ref',
+                       seeds=[e['seed'] for e in eps],
+                       seats=[list(e['learners']) for e in eps],
+                       opp_map=[e.get('opps') or {} for e in eps])
+    by_seed = {r['seed']: r for r in replays}
+    for e in eps:
+        r = by_seed.get(e['seed'])
+        assert r is not None
+        # le cours des manches peut différer (candidate échantillonné vs SL
+        # argmax) : les manches communes restent sur les MÊMES donnes (le
+        # moteur ne tire que la donne au RNG) ; les manches sans replay
+        # restent non contrôlées (correction nan -> aucune).
+        e['ctrl_rewards'] = dict(r['round_rewards'])
+    est2 = AdvantageEstimator()
+    b = est2.build(eps)                          # 1er batch : pose les stats
+    assert est2.ctrl_beta is not None
+    b = est2.build(eps)                          # 2e : applique la correction
+    info = b['info']
+    # la quasi-totalité des manches est contrôlée ; celles où le replay SL
+    # a fini plus tôt restent non contrôlées (nan -> aucune correction)
+    assert 50 < info['n_ctrl'] <= info['n'], (info['n_ctrl'], info['n'])
+    assert info['ev_ctrl'] > 0.0, info           # la chance des donnes sort
+    print(f"    intégré : beta={info['ctrl_beta']:.3f} "
+          f"ev_ctrl={info['ev_ctrl']:+.3f} n_ctrl={info['n_ctrl']}")
+    print("    OK")
+
+
+def t16_baseline_features(d):
+    print("\n== T16 : features de baseline enrichies (T2) ==")
+    from mahjong_ai.rl2.advantage import decision_features, DEC_FEAT_DIM
+    pol, col = mk(d, blocks=1, n_envs=4)
+    eps = col.play(4, 1, mode='train')
+    for e in eps:
+        rounds = sorted({k for (s, k) in e['grp_ctx'] if s == e['learners'][0]})
+        assert rounds == list(range(e['n_rounds']))
+        assert e['grp_ctx'][(e['learners'][0], 0)] == 0.0  # Phi(x_0) = 0
+    t0 = eps[0]['transitions'][0]
+    f = decision_features(np.asarray(t0['obs'], dtype=np.float32))
+    assert len(f) == DEC_FEAT_DIM == 10, len(f)
+    b = AdvantageEstimator().build(eps)
+    assert b['obs'].shape[1:] == (279, 34)
+    print(f"    decision_features -> {len(f)} dims (8 historiques + "
+          f"dora_ind_visible + hand_pairs) ; grp_ctx complet")
+    print("    OK")
+
+
+def t17_exploiter(d, tmp):
+    print("\n== T17 : exploiteur (T4, smoke) ==")
+    from mahjong_ai.rl2.exploiter import build_parser, run_exploit
+    out = os.path.join(tmp, 'exploit')
+    args = build_parser().parse_args(
+        ['--sl-discard', os.path.join(d, 'discard.pt'), '--sl-frozen', d,
+         '--grp-checkpoint', os.path.join(d, 'grp.pt'),
+         '--candidate', os.path.join(d, 'discard.pt'),   # candidat = SL (smoke)
+         '--output-dir', out, '--device', 'cpu', '--n-envs', '4',
+         '--updates', '2', '--games-per-update', '4', '--train-blocks', '1',
+         '--minibatch', '128', '--eval-games', '8', '--seed', '5'])
+    ev, path = run_exploit(args)
+    assert os.path.isfile(path)
+    assert 'rank_cand' in ev and ev['rank_cand'] > 0
+    print("    OK")
+
+
 def main():
     torch.set_num_threads(2)
     t0 = time.time()
@@ -352,6 +468,10 @@ def main():
         t11_rollback_restores(d, tmp)
         t12_opponent_pool(d, tmp)
         t13_train_with_pool(d, tmp)
+        t14_pfsp(d, tmp)
+        t15_control_variate(d)
+        t16_baseline_features(d)
+        t17_exploiter(d, tmp)
     print(f"\nTOUS LES TESTS rl2 OK ({time.time()-t0:.0f}s)")
 
 

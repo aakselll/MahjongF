@@ -85,7 +85,8 @@ class Runtime:
             return eps
         eps = self.col.play(n, mode='eval', learner_net=task['learner_net'],
                             seeds=task['seeds'], seats=task['seats'])
-        return [trim_episode(e) for e in eps]
+        return [trim_episode(e, keep_rounds=task.get('keep_rounds', False))
+                for e in eps]
 
 
 def _download(conn, manifest, cache_dir):

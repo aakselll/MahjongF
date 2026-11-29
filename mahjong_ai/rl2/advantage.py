@@ -10,6 +10,30 @@ sur les batches PRÉCÉDENTS puis appliquée au batch frais -> l'EV mesurée est
 honnête (out-of-sample). La baseline ne dépend que de l'état (jamais de
 l'action) -> le gradient reste non biaisé.
 
+Deux réducteurs de variance ajoutés (cf. RECOMMANDATIONS.md, T1/T2) :
+
+[T2] GRP et features enrichies. La prédiction GRP au DÉBUT de la manche
+     Phi(x_{k-1}) (collector.grp_ctx) entre dans la baseline comme feature :
+     fonction de l'état (indépendante des actions de la manche) -> sans
+     biais, et entraînée sur bien plus de données que la fenêtre ridge.
+     NB : la version littérale « A = G - (Phi(x_k) - Phi(x_{k-1})) » du
+     rapport N'EST PAS implémentée : Phi(x_k) dépend des actions de la
+     manche k (donc de l'action évaluée) -> baseline biaisée. La forme
+     sûre est en feature de régression (celle-ci), le shaping GRP étant
+     déjà dans le reward lui-même. decision_features gagne 2 variables
+     gratuites (copies visibles de la tuile indicatrice, potentiel de
+     paires) et la tête de danger optionnelle en ajoute 2 (p de deal-in
+     max/moyenne sur les tuiles légales — fonctions de l'état).
+
+[T1] Control variate « duplicate ». Pour les parties d'entraînement
+     rejouées par le SL de départ sur les MÊMES donnes (train.py, ctrl_frac),
+     l'avantage est corrigé par A' = G - beta * (G_sl - E[G_sl]) sur les
+     manches contrôlées. G_sl ne dépend d'aucune action du candidat ->
+     estimateur non biaisé ; beta = Cov(G, G_sl)/Var(G_sl) et E[G_sl]
+     sont estimés sur les batches PRÉCÉDENTS (EWMA) et appliqués au batch
+     frais, même philosophie out-of-sample que la ridge. La variance de la
+     chance des donnes absorbée par ce terme ne passe plus par n.
+
 Normalisation des avantages : on divise par un écart-type en moyenne mobile
 (constante sur plusieurs batches), PAS par l'écart-type du batch : normaliser
 chaque batch donne un gradient d'amplitude fixe même quand il n'y a que du
@@ -24,7 +48,8 @@ from mahjong_ai.envs.tiles import shanten_of
 from mahjong_ai.rl2.collector import ROUND_FEAT_DIM
 
 _O = _OFFSET
-DEC_FEAT_DIM = 8
+DEC_FEAT_DIM = 10          # 8 historiques + dora_ind_visible + hand_pairs
+DANGER_FEAT_DIM = 2        # [p_max légal, p_moyenne légale] (0 si pas de tête)
 
 
 def decision_features(obs):
@@ -48,8 +73,20 @@ def decision_features(obs):
     wall = float(sum(k * o[_O['wall_remaining'] + k, 0] for k in range(10)))
     dora = float((o[_O['dora_tile']] * h).sum())
     red = float(o[_O['red_hand']].sum())
+    # [T2] copies visibles de la tuile INDICATRICE (main + melds + rivières) :
+    # économie de dora, absente des 8 features historiques.
+    ind = o[_O['dora_ind']]
+    vis = h.copy()
+    vis += o[_O['own_meld_open']:_O['own_meld_open'] + 4].sum(0)
+    vis += o[_O['own_meld_ankan']:_O['own_meld_ankan'] + 4].sum(0)
+    vis += o[_O['discards_s0']:_O['last_discard_s0']].sum(0)
+    vis += o[_O['opp0_meld']:_O['own_riichi']].sum(0)   # melds opp0..opp2 (4ch chacun)
+    dora_ind_visible = float((ind * vis).sum())
+    # [T2] potentiel de paires : nb de types avec >= 2 exemplaires en main
+    hand_pairs = float((h >= 2).sum())
     return np.array([sh, riichi, opp_r, wall / 10.0, n_open, dora, red,
-                     float(total in (13, 14))], dtype=np.float32)
+                     float(total in (13, 14)), dora_ind_visible / 4.0,
+                     hand_pairs / 7.0], dtype=np.float32)
 
 
 def _poly(X):
@@ -104,12 +141,53 @@ class RidgeBaseline:
 
 class AdvantageEstimator:
     def __init__(self, rho=0.0, adv_clip=4.0, scale_momentum=0.9,
-                 window=60000, lam=50.0, use_baseline=True):
+                 window=60000, lam=50.0, use_baseline=True,
+                 ctrl_momentum=0.9):
         self.rho, self.adv_clip = rho, adv_clip
         self.scale_momentum = scale_momentum
         self.baseline = RidgeBaseline(window=window, lam=lam)
         self.use_baseline = use_baseline
         self.adv_scale = None
+        # [T1] control variate duplicate : beta = Cov(G, G_sl)/Var(G_sl) et
+        # E[G_sl], estimés sur les batches PRÉCÉDENTS (EWMA), appliqués au
+        # batch frais. None = pas encore de stats -> pas de correction.
+        self.ctrl_momentum = ctrl_momentum
+        self.ctrl_beta = None
+        self.ctrl_mean = None
+
+    # ---------------------------------------------------------------- #
+    def _apply_ctrl(self, G, C, has_ctrl):
+        """[T1] Applique le control variate aux manches contrôlées.
+
+        G (n,) retours ; C (n,) retours du SL sur les mêmes donnes (nan où
+        non contrôlé). Retourne (G', ev_ctrl, n_ctrl). La correction
+        A' = G - beta (G_sl - E[G_sl]) utilise l'estimation PRÉCÉDENTE de
+        (beta, E[G_sl]) (honnête), puis les stats sont mises à jour avec le
+        batch courant. G_sl ne dépend d'aucune action du candidat -> non
+        biaisé ; beta/mean passés = constants pour le batch courant."""
+        G_work = G.copy()
+        n_ctrl = int(has_ctrl.sum())
+        ev_ctrl = float('nan')
+        if n_ctrl < 50:
+            return G_work, ev_ctrl, n_ctrl        # trop peu de manches contrôlées
+        Gc, Cc = G[has_ctrl], C[has_ctrl]
+        varC = float(Cc.var())
+        if varC > 1e-6:
+            beta_b = float(np.cov(Gc.astype(np.float64),
+                                  Cc.astype(np.float64))[0, 1] / varC)
+            mean_b = float(Cc.mean())
+            if self.ctrl_beta is not None:
+                corr = self.ctrl_beta * (Cc - self.ctrl_mean)
+                Gc_corr = Gc - corr
+                ev_ctrl = 1.0 - float(Gc_corr.var()) / max(float(Gc.var()),
+                                                           1e-8)
+                G_work[has_ctrl] = Gc_corr
+            m = self.ctrl_momentum
+            self.ctrl_beta = (beta_b if self.ctrl_beta is None
+                              else m * self.ctrl_beta + (1 - m) * beta_b)
+            self.ctrl_mean = (mean_b if self.ctrl_mean is None
+                              else m * self.ctrl_mean + (1 - m) * mean_b)
+        return G_work, ev_ctrl, n_ctrl
 
     def _round_returns(self, ep):
         """G(seat, k) = sum_j rho^(j-k) r(seat, j)."""
@@ -123,10 +201,12 @@ class AdvantageEstimator:
         return G
 
     def build(self, episodes):
-        obs, mask, act, lp_old, G, feats = [], [], [], [], [], []
+        obs, mask, act, lp_old, G, feats, ctrl = [], [], [], [], [], [], []
         rank_sum, n_games = 0.0, 0
         for ep in episodes:
             Gr = self._round_returns(ep)
+            ctrl_r = ep.get('ctrl_rewards') or {}       # [T1] (s, k) -> G_sl
+            grp_ctx = ep.get('grp_ctx') or {}           # [T2] (s, k) -> Phi(x_{k-1})
             for t in ep['transitions']:
                 key = (t['seat'], t['round'])
                 if key not in Gr:
@@ -137,24 +217,35 @@ class AdvantageEstimator:
                 lp_old.append(t['logp_all'])
                 G.append(Gr[key])
                 feats.append(np.concatenate([
-                    ep['round_ctx'][key], decision_features(t['obs'])]))
+                    ep['round_ctx'][key],
+                    np.array([grp_ctx.get(key, 0.0)], np.float32),
+                    decision_features(t['obs']),
+                    np.asarray(t.get('danger') or (0.0, 0.0),
+                               np.float32)]))
+                c = ctrl_r.get(key)
+                ctrl.append(np.nan if c is None else float(c))
         if not obs:
             return None
         G = np.asarray(G, np.float32)
         X = np.stack(feats).astype(np.float32)
+        C = np.asarray(ctrl, np.float32)
+        has_ctrl = np.isfinite(C)
+
+        # --- [T1] control variate duplicate (manches contrôlées) ---
+        G_work, ev_ctrl, n_ctrl = self._apply_ctrl(G, C, has_ctrl)
 
         # --- baseline (ajustée sur le PASSÉ, appliquée au batch frais) ---
         ev = 0.0
         pred = self.baseline.predict(X) if self.use_baseline else None
         if pred is not None:
-            A = G - pred
-            ev = 1.0 - float(A.var()) / max(float(G.var()), 1e-8)
+            A = G_work - pred
+            ev = 1.0 - float(A.var()) / max(float(G_work.var()), 1e-8)
             used = 'ridge'
         else:
-            A = G - G.mean()
+            A = G_work - G_work.mean()
             used = 'mean'
         if self.use_baseline:
-            self.baseline.add(X, G)
+            self.baseline.add(X, G_work)
 
         sd = float(A.std())
         if self.adv_scale is None:
@@ -163,11 +254,17 @@ class AdvantageEstimator:
             m = self.scale_momentum
             self.adv_scale = m * self.adv_scale + (1 - m) * max(sd, 1e-3)
         A_n = np.clip(A / self.adv_scale, -self.adv_clip, self.adv_clip)
+        # EV totale (headline) : variance restante vs G BRUT (avant contrôle)
+        ev_tot = 1.0 - float(A.var()) / max(float(G.var()), 1e-8)
         return {
             'obs': np.stack(obs), 'mask': np.stack(mask),
             'action': np.asarray(act, np.int64),
             'logp_old_all': np.stack(lp_old).astype(np.float32),
             'adv': A_n.astype(np.float32), 'G': G,
-            'info': {'baseline': used, 'ev': ev, 'g_std': float(G.std()),
+            'info': {'baseline': used, 'ev': ev_tot, 'ev_ridge': ev,
+                     'ev_ctrl': ev_ctrl,
+                     'ctrl_beta': self.ctrl_beta,
+                     'n_ctrl': n_ctrl,
+                     'g_std': float(G.std()),
                      'adv_std_raw': sd, 'adv_scale': self.adv_scale,
                      'n': len(G)}}

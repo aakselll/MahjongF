@@ -66,7 +66,7 @@ def measure(policy, batch, device, chunk=512, max_n=None):
 
 def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
                clip_eps=0.1, target_kl=0.003, beta_ref=0.1, ent_coef=0.0,
-               grad_clip=0.5):
+               grad_clip=0.5, measure_gns=False):
     N = len(batch['action'])
     if N < 16:
         return None
@@ -76,7 +76,9 @@ def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
     hist = {k: [] for k in keys}
     kl_old_hist = []
     stopped = False
+    stop_epoch = 0
     n_steps = 0
+    g_list, g_sizes = [], []       # [T10] estimation de la batch utile (GNS)
     policy.eval()
     for ep in range(epochs):
         perm = torch.randperm(N)
@@ -103,6 +105,17 @@ def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            # [T10] gradient noise scale (McCandlish et al. 2018) : cloné
+            # AVANT le clipping, sur le 1er epoch seulement (approximation :
+            # la policy dérive légèrement entre minibatches, klold ~0.002).
+            # GNS = m * Tr(Var(g_i)) / ||E[g]||² : taille de batch au-delà de
+            # laquelle agrandir n'apporte plus rien.
+            if measure_gns and ep == 0 and len(g_list) < 12:
+                g_list.append(torch.cat(
+                    [p.grad.detach().flatten().clone()
+                     for p in policy.trainable_parameters()
+                     if p.grad is not None]).cpu())
+                g_sizes.append(int(len(idx)))
             gn = torch.nn.utils.clip_grad_norm_(
                 policy.trainable_parameters(), grad_clip)
             optimizer.step()
@@ -119,6 +132,7 @@ def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
                 kl_old_hist.append(kl_old)
             if target_kl and kl_old > 1.5 * target_kl:
                 stopped = True
+                stop_epoch = ep + 1
                 break
         if stopped:
             break
@@ -126,4 +140,12 @@ def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
     out['kl_old'] = float(kl_old_hist[-1])
     out['n_steps'] = n_steps
     out['early_stop'] = stopped
+    out['n_epochs'] = (stop_epoch if stopped else epochs)
+    if g_list:
+        Gs = torch.stack(g_list)
+        gbar = Gs.mean(0)
+        tr_var = float(((Gs - gbar) ** 2).sum(1).mean())
+        m_sz = float(np.mean(g_sizes))
+        out['gns'] = m_sz * tr_var / max(float((gbar ** 2).sum()), 1e-12)
+        out['gns_n'] = len(g_list)
     return out

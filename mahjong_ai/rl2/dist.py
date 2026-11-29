@@ -88,10 +88,16 @@ def bytes_to_tensors(buf, device='cpu'):
                       weights_only=True)
 
 
-def trim_episode(e):
-    """Épisode d'évaluation : pas de transitions (inutiles, lourdes)."""
-    return {k: e[k] for k in ('game_id', 'seed', 'learners', 'final_rank',
-                              'final_scores', 'n_rounds', 'outcomes')}
+def trim_episode(e, keep_rounds=False):
+    """Épisode d'évaluation : pas de transitions (inutiles, lourdes).
+    keep_rounds=True garde les rewards de manche (replays de contrôle [T1]
+    distribués : le learner a besoin de G_sl par manche)."""
+    keys = ('game_id', 'seed', 'learners', 'final_rank',
+            'final_scores', 'n_rounds', 'outcomes')
+    out = {k: e[k] for k in keys}
+    if keep_rounds:
+        out['round_rewards'] = e.get('round_rewards', {})
+    return out
 
 
 # ----------------------------------------------------------------------- #
@@ -475,7 +481,7 @@ class RemoteCollector:
 
     def play(self, n_games, n_learner_seats=1, mode='train',
              learner_net='policy', seeds=None, seats=None,
-             sample_opponents=False):
+             sample_opponents=False, opp_map=None, keep_rounds=False):
         hub = self.hub
         if mode == 'train':
             hub.n_learner_seats = n_learner_seats
@@ -490,7 +496,8 @@ class RemoteCollector:
         tasks = [{'learner_net': learner_net,
                   'seeds': [int(s) for s in seeds[i:i + size]],
                   'seats': [int(np.atleast_1d(s)[0]) if np.ndim(s) == 0 else
-                            [int(x) for x in s] for s in seats[i:i + size]]}
+                            [int(x) for x in s] for s in seats[i:i + size]],
+                  'keep_rounds': bool(keep_rounds)}
                  for i in range(0, n, size)]
         results = hub.run_tasks(tasks)
         eps = [e for r in results for e in r]
