@@ -89,6 +89,10 @@ def build_parser():
     p.add_argument('--ent-coef', type=float, default=0.0)
     p.add_argument('--grad-clip', type=float, default=0.5)
     # évaluation / garde-fou
+    p.add_argument('--save-every', type=int, default=20,
+                   help="sauvegarde latest.pt toutes les N updates (en plus des "
+                        "évaluations) : évite de perdre des heures si le run "
+                        "est interrompu entre deux évaluations")
     p.add_argument('--eval-every', type=int, default=20)
     p.add_argument('--eval-games', type=int, default=400)
     p.add_argument('--rollback-sigma', type=float, default=2.0)
@@ -224,6 +228,9 @@ def _train(args, ctx):
               f"| mesure {t_meas:.1f}s"
               f"{f' | workers {hub.n_workers()}' if hub else ''}] "
               f"[{time.time()-t0:.0f}s]", flush=True)
+
+        if args.save_every and upd % args.save_every == 0:
+            policy.save(os.path.join(args.output_dir, 'latest.pt'), step=upd)
 
         if upd % args.eval_every == 0:
             ev = paired_eval(col, args.eval_games,

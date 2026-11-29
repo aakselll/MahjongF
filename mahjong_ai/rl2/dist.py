@@ -113,7 +113,11 @@ def add_dist_args(p):
     g.add_argument('--worker-n-envs', type=int, default=48,
                    help="--n-envs des workers locaux")
     g.add_argument('--task-games', type=int, default=0,
-                   help="parties par tâche (0 = auto : réparti sur les workers)")
+                   help="parties par tâche (0 = auto : le batch est découpé en "
+                        "parts ÉGALES, une par worker)")
+    g.add_argument('--min-task-games', type=int, default=16,
+                   help="taille minimale d'une tâche (évite la traîne de "
+                        "minuscules tâches, ~8 s de surcoût fixe chacune)")
     g.add_argument('--max-staleness', type=int, default=0, choices=[0, 1, 2],
                    help="0 = on-policy strict ; 1-2 = accepte des parties "
                         "jouées avec des poids 1-2 updates plus vieux et garde "
@@ -128,7 +132,8 @@ def add_dist_args(p):
 # ----------------------------------------------------------------------- #
 class Hub:
     def __init__(self, files, cfg, host='0.0.0.0', port=5555, authkey=None,
-                 max_staleness=0, task_games=0, task_timeout=3600.0,
+                 max_staleness=0, task_games=0, min_task_games=16,
+                 task_timeout=3600.0,
                  base_seed=0, log=None):
         self.log = log or (lambda m: print(m, flush=True))
         key = authkey or os.environ.get('RL2_AUTHKEY') or secrets.token_hex(16)
@@ -143,6 +148,8 @@ class Hub:
         self.cfg = dict(cfg)
         self.max_staleness = int(max_staleness)
         self.task_games = int(task_games)
+        self.min_task_games = int(min_task_games)
+        self.train_batch = 0            # taille d'un batch (pour le découpage égal)
         self.task_timeout = float(task_timeout)
         self.base_seed = int(base_seed)
 
@@ -284,9 +291,14 @@ class Hub:
         return sum(len(eps) for v, eps in self.train_buf if v >= lo)
 
     def _size_for(self, info, remaining):
+        """Part ÉGALE du batch par worker (et non 1/N du reste, qui donnait une
+        suite décroissante 96, 80, 67 ... 4, 4, 4 : longue traîne de petites
+        tâches peu efficaces et workers déséquilibrés)."""
         cap = self.task_games or 2 * info['n_envs']
-        share = int(np.ceil(remaining / max(1, len(self.workers))))
-        return max(1, min(cap, max(4, share)))
+        batch = self.train_batch or remaining
+        share = int(np.ceil(batch / max(1, len(self.workers))))
+        size = max(self.min_task_games, share)
+        return max(1, min(cap, size, remaining))
 
     def _next_task(self, info):
         if self.eval_q:
@@ -398,6 +410,7 @@ class Hub:
         lag = self.max_staleness
         last = time.time()
         with self.cv:
+            self.train_batch = n
             self.train_want = n * (2 if lag > 0 else 1)
             self.cv.notify_all()
             while True:
@@ -496,7 +509,7 @@ def launch_hub(args, files, cfg, reward_mode, base_seed=0):
     host = host or '0.0.0.0'
     hub = Hub(files, cfg, host=host, port=int(port), authkey=args.authkey,
               max_staleness=args.max_staleness, task_games=args.task_games,
-              base_seed=base_seed)
+              min_task_games=args.min_task_games, base_seed=base_seed)
     ip = _guess_ip()
     print("\n[hub] === commande à lancer sur chaque machine worker ===\n"
           f"      set RL2_AUTHKEY={hub.authkey_str}      (PowerShell : "

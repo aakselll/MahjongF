@@ -174,12 +174,48 @@ def d7_validate(d, tmp):
     print("    OK :", r_loc[:70])
 
 
+def d8_task_sizes(d):
+    print("\n== D8 : découpage égal des tâches ==")
+    hub, _ = mk_hub(d, PORT0 + 9)
+    try:
+        for i in range(6):
+            hub.workers[i] = {'id': i, 'n_envs': 144, 'version': -2,
+                              'host': 'x', 'pid': 0, 'device': 'cpu', 'games': 0}
+        hub.train_batch, hub.train_want = 576, 576
+        hub.version = 0
+        sizes = []
+        with hub.lock:
+            for i in range(30):
+                t = hub._next_task(hub.workers[i % 6])
+                if t is None:
+                    break
+                sizes.append(len(t['seeds']))
+        print("    tailles :", sizes)
+        assert sizes == [96] * 6, sizes          # 1 tâche égale par worker
+        # petit batch : jamais sous min_task_games (sauf si c'est tout ce qui reste)
+        hub.train_inflight.clear(); hub.inflight_task.clear()
+        hub.train_batch, hub.train_want = 40, 40
+        sizes = []
+        with hub.lock:
+            for i in range(10):
+                t = hub._next_task(hub.workers[i % 6])
+                if t is None:
+                    break
+                sizes.append(len(t['seeds']))
+        print("    petit batch :", sizes)
+        assert sum(sizes) == 40 and min(sizes[:-1] or [16]) >= 16, sizes
+        print("    OK")
+    finally:
+        hub.close()
+
+
 def main():
     torch.set_num_threads(2)
     t0 = time.time()
     with tempfile.TemporaryDirectory() as tmp:
         d = os.path.join(tmp, 'ck')
         make_ckpts(d)
+        d8_task_sizes(d)
         d1_d2(d, tmp)
         d4_worker_killed(d)
         d5_bad_key(d)
