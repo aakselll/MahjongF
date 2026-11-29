@@ -6,6 +6,10 @@
         --checkpoint checkpoints/rl2_run2/latest.pt \
         --games 6000 --seed-base 777000000
 
+pour serveur :        
+python -m mahjong_ai.rl2.validate --sl-discard checkpoints/sl_tonpusen_la/discard.pt --sl-frozen checkpoints/sl_tonpusen_la --checkpoint checkpoints/rl2_run9/latest.pt --opponent-discard checkpoints/sl_tonpusen_red/discard.pt --games 6000 --block 2000 --serve 127.0.0.1:16390 --authkey MaCleFixe123 --local-workers 6 --worker-n-envs 96 --min-workers 6
+
+
 Évaluation appariée (mêmes donnes, mêmes sièges, adversaires argmax) :
 delta_rank > 0 = mieux que le SL. --opponent-discard remplace les 3
 adversaires (candidat ET référence SL les affrontent) : test de TRANSFERT. Affiche aussi des sous-totaux par bloc de
