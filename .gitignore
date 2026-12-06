@@ -5,3 +5,4 @@ run.bat
 *.pyc
 *.patch
 *.pt
+logs_autoplay_requetes_clientes.jsonl

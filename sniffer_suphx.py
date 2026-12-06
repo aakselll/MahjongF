@@ -21,6 +21,13 @@ Variables d'environnement :
     PMCPA_LR          : learning rate d'adaptation (defaut : 1e-4)
     PMCPA_GRAD_STEPS  : nombre de gradient updates (defaut : 3)
     PMCPA_TIMEOUT     : timeout adaptation en secondes (defaut : 60)
+
+[AUTOPLAY] Injection automatique des actions du modele dans le client
+(voir mahjong_ai/autoplayer.py et LISEZMOI-AUTOPLAY.md) :
+    AUTOPLAY_ENABLE   : "1" pour jouer automatiquement (defaut : "0")
+    AUTOPLAY_LEARN    : "1" journalise tes requetes clientes (apprentissage)
+    AUTOPLAY_DELAY_MIN_MS / AUTOPLAY_DELAY_MAX_MS : delai aleatoire avant envoi
+    AUTOPLAY_LEARN_FILE / AUTOPLAY_REQ_ID_BASE : reglages fins
 """
 import os
 import struct
@@ -41,22 +48,32 @@ from mahjong_ai.envs.multi_agent import (
     CHOW_PASS, CHOW_LOWER, CHOW_MID, CHOW_UPPER,
 )
 
+# [AUTOPLAY] injection des actions dans le client (import protege : les
+# tests stubbent mahjong_ai.* et n'ont pas besoin de ce module).
+try:
+    from mahjong_ai.autoplayer import (
+        get_autoplayer, find_offer as _ap_find_offer,
+    )
+except Exception:
+    get_autoplayer = None
+    _ap_find_offer = None
+
 N_TILES = 34
 HAND_SIZE = 13
 INITIAL_WALL_SIZE = 70
 COPIES_PER_TILE = 4
 
 # CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/tonpusen_red_run1_ex")
-CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export_new_sl")
+CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export1")
 USE_SL = os.environ.get("SL_ENABLE", "1") == "1"
 USE_LOOKAHEAD = os.environ.get("SL_USE_LOOKAHEAD", "1") == "1"
 
 # [pMCPA] Config via variables d'environnement
 PMCPA_ENABLE = os.environ.get("PMCPA_ENABLE", "1") == "1"
-PMCPA_K = int(os.environ.get("PMCPA_K", "30"))
+PMCPA_K = int(os.environ.get("PMCPA_K", "100"))
 PMCPA_LR = float(os.environ.get("PMCPA_LR", "1e-4"))
 PMCPA_GRAD_STEPS = int(os.environ.get("PMCPA_GRAD_STEPS", "3"))
-PMCPA_TIMEOUT = float(os.environ.get("PMCPA_TIMEOUT", "60"))
+PMCPA_TIMEOUT = float(os.environ.get("PMCPA_TIMEOUT", "1000"))
 
 KEYS = [0x84, 0x5E, 0x4E, 0x42, 0x39, 0xA2, 0x1F, 0x60, 0x1C]
 
@@ -617,7 +634,9 @@ class GameState:
                 self.my_seat = 0
                 _say(f"Vous etes le joueur 1 (dealer, {len(self.hand)} tuiles)")
             self.last_pending_tile = None
-            self.last_ops = None
+            # [AUTOPLAY] on garde les offres serveur (zimo/liqi/kan) pour
+            # l'injection automatique ; l'affichage ne les utilise pas.
+            self.last_ops = data.get("operation", {}) or {}
             self.pending_action = {"name": "DISCARD"}
             return
 
@@ -625,7 +644,8 @@ class GameState:
                 and "operation" in data
                 and seat == self.my_seat):
             self.last_pending_tile = None
-            self.last_ops = None
+            # [AUTOPLAY] offres serveur gardees (zimo/liqi/kan) pour l'auto-play
+            self.last_ops = data.get("operation", {}) or {}
             self.pending_action = {"name": "DISCARD"}
             return
 
@@ -633,7 +653,8 @@ class GameState:
                 and seat == self.my_seat
                 and "operation" in data):
             self.last_pending_tile = None
-            self.last_ops = None
+            # [AUTOPLAY] offres serveur gardees (kakan/liqi apres appel)
+            self.last_ops = data.get("operation", {}) or {}
             self.pending_action = {"name": "DISCARD"}
             return
 
@@ -1411,7 +1432,14 @@ def get_riichi_mask(state, phase):
     return np.array([1.0, 0.0], dtype=np.float32)
 
 
-def has_yaku(state, win_tile):
+def has_yaku(state, win_tile, hand=None, is_tsumo=False):
+    """Yaku present pour un gain sur win_tile.
+
+    hand : liste 34-idx de la main cachee SANS win_tile (has_yaku l'ajoute
+    lui-meme) ; par defaut state.hand. is_tsumo=True pour un gain sur
+    pioche : le menzen tsumo compte alors comme yaku si la main est
+    fermee (ankan/daiminkan geres via les melds).
+    """
     try:
         from mahjong.hand_calculating.hand import HandCalculator
         from mahjong.hand_calculating.hand_config import HandConfig, OptionalRules
@@ -1440,7 +1468,8 @@ def has_yaku(state, win_tile):
                 melds.append(Meld(meld_type=Meld.KAN, tiles=ts, opened=False))
             else:
                 return False
-        tiles136 += [mk(t) for t in state.hand]
+        hand_tiles = list(state.hand) if hand is None else list(hand)
+        tiles136 += [mk(t) for t in hand_tiles]
         win136 = mk(win_tile)
         tiles136.append(win136)
 
@@ -1449,7 +1478,7 @@ def has_yaku(state, win_tile):
         round_wind = winds[state.round_wind_idx % 4]
 
         config = HandConfig(
-            is_tsumo=False,
+            is_tsumo=bool(is_tsumo),
             is_riichi=bool(state.own_riichi),
             is_houtei=(state.wall_remaining == 0),
             player_wind=seat_wind,
@@ -1511,6 +1540,83 @@ def get_ron_mask(state, phase, pending_tile, ops):
 # RECOMMANDATION
 # ═══════════════════════════════════════════════════════════════════════
 
+def hand_is_closed(state):
+    """[TSUMO] Main fermee ? Aucun meld ouvert (pon/chi/daiminkan/kakan).
+    Seul l'ankan (kan_closed) preserve la fermeture."""
+    for m in state.melds:
+        if m.get("type") != "kan_closed":
+            return False
+    return True
+
+
+def get_tsumo_mask(state, phase):
+    """[TSUMO] Arbre de decision miroir de get_ron_mask, pour le gain sur
+    pioche (zimo). Differences vs ron :
+      - furiten NON applicable : le tsumo reste valide meme en furiten ;
+      - le menzen tsumo compte comme yaku pour une main fermee.
+
+    Etapes :
+      1. phase DISCARD uniquement (tour propre : apres pioche ou au deal,
+         ce qui couvre aussi le Tenhou du dealer) et siege connu ;
+      2. porte legale serveur : offre type 8 (OP_ZIMO) dans last_ops ;
+      3. main a 14 tuiles incluant la pioche (protection anti-desync) ;
+      4. shanten(counts) == -1 : main complete avec la tuile piochee
+         (rejette une offre stale/mal parse) ;
+      5. yaku verifie avec is_tsumo=True sur la main SANS la tuile
+         piochee (has_yaku re-ajoute win_tile lui-meme) ;
+      6. si la lib mahjong est absente ou l'analyse impossible, repli sur
+         l'offre serveur seule (comportement anterieur).
+    """
+    no = np.array([1.0, 0.0], dtype=np.float32)
+    yes = np.array([1.0, 1.0], dtype=np.float32)
+    if phase != "DISCARD" or state.my_seat is None:
+        return no
+
+    # porte legale : le serveur doit offrir le zimo (type 8)
+    offer_ok = False
+    if _ap_find_offer is not None:
+        offer, _ = _ap_find_offer(state, 8)   # 8 = OP_ZIMO
+        if offer is None:
+            return no
+        offer_ok = True
+
+    try:
+        from mahjong.shanten import Shanten
+        _sh = Shanten()
+        counts = np.zeros(34, dtype=np.int32)
+        for t in state.hand:
+            counts[t] += 1
+        # les melds participent a la main ; un kan compte pour 1 tuile de
+        # moins (4 tuiles posees pour un set de 3) — cf. get_ron_mask
+        for m in state.melds:
+            for t in m["tiles"]:
+                counts[t] += 1
+        for m in state.melds:
+            if m["type"] in ("kan_closed", "shouminkan", "kan_open"):
+                counts[m["tiles"][0]] -= 1
+        if int(counts.sum()) != 14:
+            # etat mal syncrone : on retombe sur l'offre seule
+            return yes if offer_ok else no
+        if _sh.calculate_shanten(counts.tolist()) != -1:
+            return no   # offre stale : la main n'est pas complete
+        drawn = None
+        try:
+            drawn = state._last_draw_per_seat[state.my_seat]
+        except Exception:
+            drawn = None
+        if drawn is not None and 0 <= drawn < N_TILES:
+            hand_no_draw = list(state.hand)
+            hand_no_draw.remove(int(drawn))
+            if not has_yaku(state, drawn, hand=hand_no_draw, is_tsumo=True):
+                return no   # main complete mais sans yaku
+        # drawn inconnu : offre + main complete suffisent (cf. docstring)
+    except Exception as e:
+        print(f"[WARN] get_tsumo_mask: {e}", flush=True)
+        return yes if offer_ok else no
+
+    return yes
+
+
 def _normalized(probs, mask):
     if mask.sum() <= 0:
         return None
@@ -1559,72 +1665,138 @@ def _best_riichi_discard(state, head_probs):
         return ""
 
 
-def compute_final_recommendation(state, head_probs, phase):
+def compute_final_action(state, head_probs, phase):
+    """[AUTOPLAY] Action structuree (dict) + proba, meme logique que
+    compute_final_recommendation mais exploitable par l'auto-play.
+
+    Les offres serveur (last_ops) servent a verifier la legalite ; la copie
+    rouge d'un 5 est gardee si possible (on defausse la copie normale).
+    """
     pending = state.last_pending_tile
-    ops = state.last_ops
 
     if phase == "CALL":
-        ron_mask = get_ron_mask(state, phase, pending, ops)
+        ron_mask = get_ron_mask(state, phase, pending, state.last_ops)
         if ron_mask[1] > 0.5:
-            return ("RON", 1.0, "")
+            return {"kind": "RON"}, 1.0
 
-        kan_mask = get_kong_mask(state, phase, pending, ops)
+        kan_mask = get_kong_mask(state, phase, pending, state.last_ops)
         m = _normalized(head_probs["kong"], kan_mask)
         if m is not None and m[1] > 0.5:
-            detail = (f"daiminkan({tile_str(pending)})"
-                      if pending is not None else "")
-            return ("KAN", float(m[1]), detail)
+            return {"kind": "KAN", "kan_kind": "ming",
+                    "pending_t34": pending}, float(m[1])
 
-        pon_mask = get_pong_mask(state, phase, pending, ops)
+        pon_mask = get_pong_mask(state, phase, pending, state.last_ops)
         m = _normalized(head_probs["pong"], pon_mask)
         if m is not None and m[1] > 0.5:
-            detail = f"pon({tile_str(pending)})" if pending is not None else ""
-            return ("PON", float(m[1]), detail)
+            return {"kind": "PON", "pending_t34": pending}, float(m[1])
 
-        chi_mask = get_chow_mask(state, phase, pending, ops)
+        chi_mask = get_chow_mask(state, phase, pending, state.last_ops)
         m = _normalized(head_probs["chow"], chi_mask)
         if m is not None and chi_mask[1:].sum() > 0:
             best_variant = int(np.argmax(m[1:])) + 1
             if m[best_variant] > 0.5:
-                labels = {CHOW_LOWER: "lower", CHOW_MID: "mid", CHOW_UPPER: "upper"}
-                return ("CHI", float(m[best_variant]),
-                        f"chi {labels.get(best_variant, '?')}")
+                return {"kind": "CHI", "variant": best_variant,
+                        "pending_t34": pending}, float(m[best_variant])
 
-        return ("PASSER", 1.0, "")
+        return {"kind": "PASS"}, 1.0
 
     if phase == "DISCARD":
-        kan_mask = get_kong_mask(state, phase, pending, ops)
+        # [TSUMO] arbre de decision miroir de get_ron_mask : offre serveur
+        # (type 8) + main complete + yaku (menzen tsumo compte pour une
+        # main fermee). Furiten non applicable au tsumo.
+        tsumo_mask = get_tsumo_mask(state, phase)
+        if tsumo_mask[1] > 0.5:
+            return {"kind": "ZIMO"}, 1.0
+
+        kan_mask = get_kong_mask(state, phase, pending, state.last_ops)
         m = _normalized(head_probs["kong"], kan_mask)
         if m is not None and m[1] > 0.5:
-            detail = ""
             for t in range(N_TILES):
                 if state.hand_counts[t] >= 4:
-                    detail = f"ankan({tile_str(t)})"
-                    break
-            if not detail:
-                for meld in state.melds:
-                    if isinstance(meld, dict) and meld.get("type") == "pon":
-                        t = meld["tiles"][0]
-                        if state.hand_counts[t] >= 1:
-                            detail = f"shouminkan({tile_str(t)})"
-                            break
-            return ("KAN", float(m[1]), detail)
+                    return {"kind": "KAN", "kan_kind": "an",
+                            "tile34": t}, float(m[1])
+            for meld in state.melds:
+                if isinstance(meld, dict) and meld.get("type") == "pon":
+                    t = meld["tiles"][0]
+                    if state.hand_counts[t] >= 1:
+                        return {"kind": "KAN", "kan_kind": "kakan",
+                                "tile34": t}, float(m[1])
+            # defaut defensif : la premiere combinaison offerte tranchera
+            return {"kind": "KAN", "kan_kind": "an",
+                    "tile34": None}, float(m[1])
 
         riichi_mask = get_riichi_mask(state, phase)
         m = _normalized(head_probs["riichi"], riichi_mask)
         if m is not None and m[1] > 0.5:
             riichi_discard_str = _best_riichi_discard(state, head_probs)
-            detail = f"-> puis defausser {riichi_discard_str}" if riichi_discard_str else ""
-            return ("RIICHI", float(m[1]), detail)
+            tile34 = tile_to_34(riichi_discard_str) if riichi_discard_str \
+                else None
+            return {"kind": "RIICHI", "tile34": tile34}, float(m[1])
 
         discard_mask = get_discard_mask(state)
         discard_probs = _normalized(head_probs["discard"], discard_mask)
         if discard_probs is not None:
             best_idx = int(np.argmax(discard_probs))
-            return ("DISCARD", float(discard_probs[best_idx]),
-                    disp_tile(state, best_idx))
-        return None
+            use_red = False
+            if best_idx in _RED_TYPES:
+                k = _RED_TYPES.index(best_idx)
+                normal_copies = int(state.hand_counts[best_idx]) - (
+                    1 if state.red_hand[k] else 0)
+                use_red = normal_copies <= 0
+            moqie = (state._last_draw_per_seat[state.my_seat] == best_idx) \
+                if state.my_seat is not None else False
+            return {"kind": "DISCARD", "tile34": best_idx,
+                    "use_red": use_red, "moqie": moqie}, \
+                float(discard_probs[best_idx])
 
+    return None, 0.0
+
+
+def compute_final_recommendation(state, head_probs, phase):
+    """Recommandation affichee, derivee de l'action structuree."""
+    action, prob = compute_final_action(state, head_probs, phase)
+    if action is None:
+        return None
+    kind = action["kind"]
+    pending = action.get("pending_t34") if isinstance(action, dict) \
+        else None
+    if pending is None:
+        pending = state.last_pending_tile
+
+    if kind == "RON":
+        return ("RON", 1.0, "")
+    if kind == "ZIMO":
+        drawn = None
+        if state.my_seat is not None:
+            drawn = state._last_draw_per_seat[state.my_seat]
+        detail = f"tsumo({tile_str(drawn)})" if drawn is not None else ""
+        return ("ZIMO", 1.0, detail)
+    if kind == "PASS":
+        return ("PASSER", 1.0, "")
+    if kind == "KAN":
+        if phase == "CALL":
+            detail = (f"daiminkan({tile_str(pending)})"
+                      if pending is not None else "")
+        elif action.get("tile34") is not None:
+            detail = (f"ankan({tile_str(action['tile34'])})"
+                      if action.get("kan_kind") == "an"
+                      else f"shouminkan({tile_str(action['tile34'])})")
+        else:
+            detail = ""
+        return ("KAN", prob, detail)
+    if kind == "PON":
+        detail = f"pon({tile_str(pending)})" if pending is not None else ""
+        return ("PON", prob, detail)
+    if kind == "CHI":
+        labels = {CHOW_LOWER: "lower", CHOW_MID: "mid", CHOW_UPPER: "upper"}
+        return ("CHI", prob, f"chi {labels.get(action.get('variant'), '?')}")
+    if kind == "RIICHI":
+        t34 = action.get("tile34")
+        detail = f"-> puis defausser {tile_str(t34)}" if t34 is not None \
+            else ""
+        return ("RIICHI", prob, detail)
+    if kind == "DISCARD":
+        return ("DISCARD", prob, disp_tile(state, action["tile34"]))
     return None
 
 
@@ -1764,7 +1936,7 @@ def show_all_heads(state, head_probs, phase, inference_tag=""):
 # DECISION
 # ═══════════════════════════════════════════════════════════════════════
 
-def decide(state):
+def decide(state, flow=None):
     models = load_sl_models()
     if models is None:
         state.pending_action = None
@@ -1807,8 +1979,31 @@ def decide(state):
             adapted_tag = ""
     t1 = time.time()
 
+    # [AUTOPLAY] action structuree AVANT de nettoyer l'etat du tour
+    auto_action = None
+    try:
+        auto_action, _auto_prob = compute_final_action(state, head_probs,
+                                                       phase)
+    except Exception as e:
+        _say(f"[AUTO] compute_final_action : {e}")
+        import traceback
+        traceback.print_exc()
+        auto_action = None
+
     show_all_heads(state, head_probs, phase, inference_tag=adapted_tag)
     print(f"  (inference {adapted_tag} : {(t1-t0)*1000:.1f} ms)", flush=True)
+
+    # [AUTOPLAY] injection de l'action dans le client Mahjong Soul
+    if (auto_action is not None and flow is not None
+            and get_autoplayer is not None):
+        try:
+            ap = get_autoplayer((CHOW_LOWER, CHOW_MID, CHOW_UPPER),
+                                tile_to_34)
+            ap.send(flow, state, auto_action)
+        except Exception as e:
+            _say(f"[AUTO] send : {e}")
+            import traceback
+            traceback.print_exc()
 
     state.last_claimed_tile = None
     state.last_chi_tiles = None
@@ -1829,6 +2024,54 @@ def _say(msg):
     print(f"[{ts_now}] {msg}", flush=True)
 
 
+# ------------------------------------------------------------------
+# [AUTOPLAY] helpers pour les trames du CLIENT
+# ------------------------------------------------------------------
+
+GAME_INPUT_METHODS = (
+    ".lq.FastTest.inputOperation",
+    ".lq.FastTest.inputChiPengGang",
+    ".lq.FastTest.confirmNewRound",
+)
+
+
+def _client_req_name(content):
+    """Nom de methode d'une trame client (type 2), sans dependance pb.
+
+    Wrapper = champ 1 (name, string) -> tag 0x0A + longueur + octets.
+    """
+    try:
+        if len(content) < 5 or content[0] != 2 or content[3] != 0x0A:
+            return None
+        ln = content[4]
+        if 5 + ln > len(content):
+            return None
+        return content[5:5 + ln].decode("utf-8", "ignore")
+    except Exception:
+        return None
+
+
+def _learn_capture_client_request(msg):
+    """[AUTOPLAY] mode apprentissage : journalise une requete reelle."""
+    try:
+        if get_autoplayer is None:
+            return
+        ap = get_autoplayer((CHOW_LOWER, CHOW_MID, CHOW_UPPER), tile_to_34)
+        if not ap.learn:
+            return
+        content = msg.content
+        if len(content) < 3 or content[0] != 2:
+            return
+        req_id = struct.unpack("<H", content[1:3])[0]
+        wrapper = pb.Wrapper()
+        wrapper.ParseFromString(content[3:])
+        if wrapper.name in (".lq.FastTest.inputOperation",
+                            ".lq.FastTest.inputChiPengGang"):
+            ap.on_client_frame(wrapper.name, wrapper.data.hex(), req_id)
+    except Exception:
+        pass
+
+
 class SnifferAddon:
     def __init__(self):
         global _state
@@ -1840,6 +2083,10 @@ class SnifferAddon:
             _say(f"pMCPA : {'ON' if PMCPA_ENABLE else 'OFF'}")
             load_sl_models()
 
+        # [AUTOPLAY] initialise l'auto-play (affiche les bannieres)
+        if get_autoplayer is not None:
+            get_autoplayer((CHOW_LOWER, CHOW_MID, CHOW_UPPER), tile_to_34)
+
     def websocket_message(self, flow):
         if flow.websocket is None:
             return
@@ -1847,7 +2094,18 @@ class SnifferAddon:
             msg = flow.websocket.messages[-1]
         except (IndexError, AttributeError):
             return
-        if msg.is_text or msg.from_client:
+        # [AUTOPLAY] trames du CLIENT : garde anti double-action + apprentissage
+        if msg.from_client and not getattr(msg, "injected", False):
+            name = _client_req_name(msg.content)
+            if name in GAME_INPUT_METHODS and get_autoplayer is not None:
+                try:
+                    get_autoplayer((CHOW_LOWER, CHOW_MID, CHOW_UPPER),
+                                   tile_to_34).notify_user_action()
+                except Exception:
+                    pass
+            _learn_capture_client_request(msg)
+            return
+        if msg.is_text:
             return
 
         try:
@@ -1867,7 +2125,7 @@ class SnifferAddon:
 
         if _state.pending_action is not None:
             try:
-                decide(_state)
+                decide(_state, flow=flow)
             except Exception as e:
                 _say(f"[ERREUR] decide : {e}")
                 import traceback

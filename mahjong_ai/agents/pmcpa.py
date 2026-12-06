@@ -157,7 +157,7 @@ class PMCPA:
         self.reward_scale = float(reward_scale)
         self.verbose = bool(verbose)
         configured_workers = (
-            os.environ.get("PMCPA_N_WORKERS", "4")
+            os.environ.get("PMCPA_N_WORKERS", "6")
             if n_workers is None else n_workers
         )
         self.n_workers = max(1, int(configured_workers))
