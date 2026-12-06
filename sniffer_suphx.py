@@ -363,6 +363,8 @@ class GameState:
                 "SUPHX_GAME_FORMAT doit valoir 'hanchan' ou 'tonpuu'"
             )
         self.scores = [0.0, 0.0, 0.0, 0.0]
+        # [AGARI] sticks de riichi sur la table (mis a jour a chaque NewRound)
+        self.liqibang = 0
         self._score_baseline = None
         self._initial_wall_size = INITIAL_WALL_SIZE
         self._safe_after_riichi = [np.zeros(N_TILES, dtype=np.float32) for _ in range(4)]
@@ -698,6 +700,9 @@ class GameState:
         self.round_wind_idx = int(data.get("chang", 0) or 0)
         self.dealer_seat = int(data.get("ju", 0) or 0)
         self.honba = int(data.get("ben", 0) or 0)
+        # [AGARI] sticks de riichi sur la table au debut du tour (les sticks
+        # declares APRES — dont le notre — sont ajoutes dans rule_based_agari)
+        self.liqibang = int(data.get("liqibang", 0) or 0)
 
         raw_scores = data.get("scores")
         if isinstance(raw_scores, list) and len(raw_scores) == 4:
@@ -1432,6 +1437,44 @@ def get_riichi_mask(state, phase):
     return np.array([1.0, 0.0], dtype=np.float32)
 
 
+def _build_hand_136(state, win_tile, hand=None):
+    """[AGARI] Construit la representation 136 pour HandCalculator.
+
+    Renvoie (tiles136, melds136, win136) ou (None, None, None) si un
+    meld a un type inconnu. hand : main cachee SANS win_tile (ajoute ici).
+    """
+    from mahjong.meld import Meld
+
+    used = {}
+
+    def mk(t):
+        c = used.get(t, 0)
+        used[t] = c + 1
+        return t * 4 + c
+
+    tiles136 = []
+    melds136 = []
+    for m in state.melds:
+        ts = [mk(t) for t in m["tiles"]]
+        tiles136 += ts
+        mt = m["type"]
+        if mt == "chi":
+            melds136.append(Meld(meld_type=Meld.CHI, tiles=ts, opened=True))
+        elif mt == "pon":
+            melds136.append(Meld(meld_type=Meld.PON, tiles=ts, opened=True))
+        elif mt in ("kan_open", "shouminkan"):
+            melds136.append(Meld(meld_type=Meld.KAN, tiles=ts, opened=True))
+        elif mt == "kan_closed":
+            melds136.append(Meld(meld_type=Meld.KAN, tiles=ts, opened=False))
+        else:
+            return None, None, None
+    hand_tiles = list(state.hand) if hand is None else list(hand)
+    tiles136 += [mk(t) for t in hand_tiles]
+    win136 = mk(win_tile)
+    tiles136.append(win136)
+    return tiles136, melds136, win136
+
+
 def has_yaku(state, win_tile, hand=None, is_tsumo=False):
     """Yaku present pour un gain sur win_tile.
 
@@ -1443,35 +1486,10 @@ def has_yaku(state, win_tile, hand=None, is_tsumo=False):
     try:
         from mahjong.hand_calculating.hand import HandCalculator
         from mahjong.hand_calculating.hand_config import HandConfig, OptionalRules
-        from mahjong.meld import Meld
 
-        used = {}
-
-        def mk(t):
-            c = used.get(t, 0)
-            used[t] = c + 1
-            return t * 4 + c
-
-        tiles136 = []
-        melds = []
-        for m in state.melds:
-            ts = [mk(t) for t in m["tiles"]]
-            tiles136 += ts
-            mt = m["type"]
-            if mt == "chi":
-                melds.append(Meld(meld_type=Meld.CHI, tiles=ts, opened=True))
-            elif mt == "pon":
-                melds.append(Meld(meld_type=Meld.PON, tiles=ts, opened=True))
-            elif mt in ("kan_open", "shouminkan"):
-                melds.append(Meld(meld_type=Meld.KAN, tiles=ts, opened=True))
-            elif mt == "kan_closed":
-                melds.append(Meld(meld_type=Meld.KAN, tiles=ts, opened=False))
-            else:
-                return False
-        hand_tiles = list(state.hand) if hand is None else list(hand)
-        tiles136 += [mk(t) for t in hand_tiles]
-        win136 = mk(win_tile)
-        tiles136.append(win136)
+        tiles136, melds, win136 = _build_hand_136(state, win_tile, hand)
+        if tiles136 is None:
+            return False
 
         winds = [27, 28, 29, 30]
         seat_wind = winds[(state.my_seat - state.dealer_seat) % 4]
@@ -1494,6 +1512,89 @@ def has_yaku(state, win_tile, hand=None, is_tsumo=False):
     except Exception as e:
         print(f"[WARN] has_yaku: {e}", flush=True)
         return False
+
+
+def get_win_value(state, win_tile, is_tsumo, hand=None):
+    """[AGARI][LITTERATURE] Valeur complete d'un gain (han/fu/yakus/points).
+
+    Moteur identique a has_yaku mais renvoie les POINTS calcules par
+    HandCalculator au lieu de les jeter. Sert au N2 de agari_decision
+    (journalisation + dominance) et a l'affichage. None si la lib est
+    absente ou la main invalide.
+    """
+    try:
+        from mahjong.hand_calculating.hand import HandCalculator
+        from mahjong.hand_calculating.hand_config import HandConfig, OptionalRules
+
+        if win_tile is None:
+            return None
+        tiles136, melds, win136 = _build_hand_136(state, win_tile, hand)
+        if tiles136 is None:
+            return None
+
+        winds = [27, 28, 29, 30]
+        seat_wind = winds[(state.my_seat - state.dealer_seat) % 4]
+        round_wind = winds[state.round_wind_idx % 4]
+
+        config = HandConfig(
+            is_tsumo=bool(is_tsumo),
+            is_riichi=bool(state.own_riichi),
+            is_houtei=(state.wall_remaining == 0),
+            player_wind=seat_wind,
+            round_wind=round_wind,
+            options=OptionalRules(has_open_tanyao=True,
+                                    has_double_yakuman=True),
+        )
+        res = HandCalculator().estimate_hand_value(
+            tiles136, win136, melds=melds, config=config)
+        if res.error is not None:
+            return None
+        cost = res.cost if isinstance(res.cost, dict) else \
+            {"main": getattr(res.cost, "main", 0),
+             "additional": getattr(res.cost, "additional", 0),
+             "total": getattr(res.cost, "total", 0)}
+        return {
+            "han": int(res.han) if res.han else 0,
+            "fu": int(res.fu) if res.fu else 0,
+            "yaku": [getattr(y, "name", "?") for y in (res.yaku or [])],
+            # ron : main = montant paye par le discarder ;
+            # tsumo : main = paiement du dealer, additional = paiement enfant
+            "main": int(cost.get("main", 0) or 0),
+            "additional": int(cost.get("additional", 0) or 0),
+            "total": int(cost.get("total", 0) or 0),
+            "is_tsumo": bool(is_tsumo),
+        }
+    except Exception as e:
+        print(f"[WARN] get_win_value: {e}", flush=True)
+        return None
+
+
+def _points_from_hanfu(fu, han, is_dealer, is_tsumo):
+    """[AGARI] Formule standard des points (caps mangan/haneman/baiman/
+    sanbaiman/yakuman). Utilisee pour la victoire maximale theorique
+    (ura dora best-case) de rule_based_agari.
+    """
+    if han >= 13:
+        base = 8000
+    elif han >= 11:
+        base = 6000
+    elif han >= 8:
+        base = 4000
+    elif han >= 6:
+        base = 3000
+    elif han >= 5:
+        base = 2000
+    else:
+        base = min(int(fu) * 2 ** (2 + han), 2000)
+    if not is_tsumo:
+        pts = base * 6 if is_dealer else base * 4
+        return -(-pts // 100) * 100          # arrondi sup 100
+    if is_dealer:
+        each = -(-base * 2 // 100) * 100
+        return each * 3
+    dealer_pay = -(-base * 2 // 100) * 100
+    child_pay = -(-base // 100) * 100
+    return dealer_pay + 2 * child_pay
 
 
 def get_ron_mask(state, phase, pending_tile, ops):
@@ -1617,6 +1718,151 @@ def get_tsumo_mask(state, phase):
     return yes
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# DECISION AGARI (ron/tsumo) — derivee de la litterature
+#
+#   Suphx (Ni et al. 2020, arXiv:2003.13590, §2.1 "winning model") :
+#     modele a base de regles distinct des 5 modeles appris — declarer
+#     toujours, SAUF dernier tour si la victoire laisse quand meme dernier.
+#   Mortal (Equim-chan, libriichi agent_helper.rs rule_based_agari L226-325) :
+#     "agari guard" par regles au-dessus de la politique apprise — declarer
+#     si pas all-last / dealer / pas dernier ; en all-last dernier au score,
+#     declarer seulement si la victoire MAXIMALE THEORIQUE (ura dora
+#     best-case si riichi) evite la derniere place ou permet le 西入.
+#   akochan : evalue le gain par espérance de points ; le refus de gain
+#     n'apparait que dans ces memes situations de fin de partie.
+# ═══════════════════════════════════════════════════════════════════════
+
+def _fmt_win_value(value):
+    """[AGARI] Ligne de synthese han/fu/points pour l'affichage."""
+    if not value:
+        return ""
+    try:
+        s = f"{value['han']}han{value['fu']}fu {value['total']} pts"
+        if value.get("is_tsumo") and value.get("main"):
+            s += f" ({value['main']}+{value['additional']}x2)"
+        return s
+    except Exception:
+        return ""
+
+
+def rule_based_agari(state, value, win_tile, is_ron):
+    """[AGARI][N3] Regle de declaration (Mortal rule_based_agari adapte,
+    branche Suphx all-last incluse). Renvoie True = declarer le gain.
+
+    Preconditions : N1 (legalite) et N2 (valeur) deja passes par l'appelant.
+    Approximations vs Mortal : ura dora borne sup (1 han par indicateur,
+    cap yakuman) au lieu de l'enumeration best-case ; sticks de riichi des
+    rivaux du tour courant non comptes (seulement ceux du NewRound + le
+    notre) ; 西入/30000 garde (mort sur Majsoul mais fidele a Mortal/Tenhou).
+    """
+    # contexte de fin de partie : dernier tour du format
+    last_chang = 1 if getattr(state, "game_format", "tonpuu") == "hanchan" \
+        else 0
+    is_all_last = (getattr(state, "round_wind_idx", 0) == last_chang
+                   and getattr(state, "dealer_seat", 0) == 3)
+    is_dealer = (getattr(state, "my_seat", 0) == getattr(state,
+                                                        "dealer_seat", 0))
+
+    def _abs_scores():
+        base = getattr(state, "_score_baseline", None) or [25000.0] * 4
+        scores = getattr(state, "scores", None) or [0.0] * 4
+        return [float(base[p]) + float(scores[p]) * 1000.0
+                for p in range(4)]
+
+    def _rank(scores):
+        # rang 0-based (0=1er, 3=dernier) comme Mortal : "rank < 3" =
+        # pas dernier [Mortal get_rank / L240, L324]
+        me = scores[state.my_seat]
+        return sum(1 for p in range(4)
+                   if p != state.my_seat and scores[p] > me)
+
+    # (a) pas all-last, ou dealer, ou pas dernier au score -> declarer
+    #     [Suphx §2.1 L172 / Mortal L240]
+    if not is_all_last or is_dealer or _rank(_abs_scores()) < 3:
+        return True
+
+    # all-last, non-dealer, dernier au score : la victoire doit permettre
+    # d'echapper a la derniere place pour valoir le coup [Mortal L254-324]
+    if value is None:
+        # N2 non calculable (lib absente) -> on declare par defaut,
+        # comportement anterieur + regle Suphx hors all-last
+        return True
+
+    max_total = int(value.get("total", 0) or 0)
+    if state.own_riichi and 0 < value.get("han", 0) < 13:
+        # victoire maximale theorique : ura dora best-case (borne sup :
+        # chaque indicateur peut matcher) [Mortal L255-290]
+        n_ura = min(len(getattr(state, "dora_indicators", []) or []), 8)
+        max_han = min(value["han"] + n_ura, 13)
+        max_total = _points_from_hanfu(value["fu"], max_han, is_dealer,
+                                       value.get("is_tsumo", False))
+
+    sticks = (getattr(state, "liqibang", 0) or 0) \
+        + (1 if getattr(state, "own_riichi", False) else 0)
+    exp = _abs_scores()
+    i = state.my_seat
+    exp[i] += max_total + sticks * 1000 + state.honba * 300
+    if value.get("is_tsumo"):
+        for p in range(4):
+            if p == i:
+                continue
+            pay = value.get("main", 0) if p == state.dealer_seat \
+                else value.get("additional", 0)
+            exp[p] -= pay + state.honba * 100
+    else:
+        payer = getattr(state, "last_discarder_seat", None)
+        if payer is None or payer == i:
+            payer = (i + 1) % 4
+        exp[payer] -= max_total + state.honba * 300
+
+    # (e1) 西入 / 30000 encore possible apres le gain [Mortal L319]
+    if all(s < 30000 for s in exp):
+        return True
+    # (e2) la meilleure sortie theorique evite la derniere place
+    return _rank(exp) < 3
+
+
+def agari_decision(state, kind, win_tile=None):
+    """[AGARI] Arbre de decision ron/tsumo en 3 niveaux, derive de la
+    litterature (Suphx §2.1, Mortal rule_based_agari, akochan) :
+
+      N1 legalite  : masques (get_ron_mask / get_tsumo_mask) — verifie par
+                     l'appelant AVANT d'appeler cette fonction ;
+      N2 valeur    : get_win_value -> han/fu/yakus/points, journalises et
+                     affiches ; verifie la dominance (total > 0) ;
+      N3 declaration: rule_based_agari -> toujours declarer, sauf all-last
+                     dernier-au-score avec victoire max insuffisante.
+
+    Renvoie (action_dict|None, value_dict|None). action_dict=None = refus :
+    l'appelant poursuit alors avec les alternatives (kan/pon/chi/discard).
+    """
+    if win_tile is None:
+        if kind == "RON":
+            win_tile = getattr(state, "last_pending_tile", None)
+        elif state.my_seat is not None:
+            win_tile = state._last_draw_per_seat[state.my_seat]
+    hand_for_value = None
+    if kind == "ZIMO" and win_tile is not None:
+        # get_win_value re-ajoute win_tile lui-meme : pour un tsumo la main
+        # contient deja la tuile piochee -> on la retire de la copie
+        hand_for_value = list(state.hand)
+        try:
+            hand_for_value.remove(int(win_tile))
+        except ValueError:
+            hand_for_value = None
+    value = get_win_value(state, win_tile, is_tsumo=(kind == "ZIMO"),
+                          hand=hand_for_value)
+    # N2 : dominance — un gain legal est strictement positif (minima
+    # verifies : ron >= 1000 pts, tsumo >= 3 paiements + sticks)
+    if value is not None and (value.get("total") or 0) <= 0:
+        return None, value
+    # N3 : regle de declaration de la litterature
+    if not rule_based_agari(state, value, win_tile, is_ron=(kind == "RON")):
+        return None, value
+    return {"kind": kind, "value": value}, value
+
+
 def _normalized(probs, mask):
     if mask.sum() <= 0:
         return None
@@ -1677,7 +1923,12 @@ def compute_final_action(state, head_probs, phase):
     if phase == "CALL":
         ron_mask = get_ron_mask(state, phase, pending, state.last_ops)
         if ron_mask[1] > 0.5:
-            return {"kind": "RON"}, 1.0
+            # [AGARI][N2+N3] valeur + regle de declaration (litterature) :
+            # refus possible en all-last dernier-au-score -> on poursuit
+            # alors avec les alternatives (kan/pon/chi).
+            action, _ = agari_decision(state, "RON", pending)
+            if action is not None:
+                return action, 1.0
 
         kan_mask = get_kong_mask(state, phase, pending, state.last_ops)
         m = _normalized(head_probs["kong"], kan_mask)
@@ -1706,7 +1957,13 @@ def compute_final_action(state, head_probs, phase):
         # main fermee). Furiten non applicable au tsumo.
         tsumo_mask = get_tsumo_mask(state, phase)
         if tsumo_mask[1] > 0.5:
-            return {"kind": "ZIMO"}, 1.0
+            # [AGARI][N2+N3] meme arbre que le ron ; refus possible en
+            # all-last dernier-au-score -> kan/riichi/discard ensuite.
+            drawn = state._last_draw_per_seat[state.my_seat] \
+                if state.my_seat is not None else None
+            action, _ = agari_decision(state, "ZIMO", drawn)
+            if action is not None:
+                return action, 1.0
 
         kan_mask = get_kong_mask(state, phase, pending, state.last_ops)
         m = _normalized(head_probs["kong"], kan_mask)
@@ -1764,12 +2021,15 @@ def compute_final_recommendation(state, head_probs, phase):
         pending = state.last_pending_tile
 
     if kind == "RON":
-        return ("RON", 1.0, "")
+        return ("RON", 1.0, _fmt_win_value(action.get("value")))
     if kind == "ZIMO":
         drawn = None
         if state.my_seat is not None:
             drawn = state._last_draw_per_seat[state.my_seat]
         detail = f"tsumo({tile_str(drawn)})" if drawn is not None else ""
+        value_detail = _fmt_win_value(action.get("value"))
+        if value_detail:
+            detail = f"{detail} {value_detail}" if detail else value_detail
         return ("ZIMO", 1.0, detail)
     if kind == "PASS":
         return ("PASSER", 1.0, "")

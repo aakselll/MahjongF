@@ -438,6 +438,15 @@ class MajsoulAutoplayer:
         if built is None:
             return
         method, kwargs = built
+        # [AGARI] journalisation de la valeur du gain si disponible
+        val = action.get("value") if isinstance(action, dict) else None
+        if val:
+            try:
+                _say(f"[AUTO] {action.get('kind')} declare : "
+                     f"{val.get('han')}han{val.get('fu')}fu "
+                     f"{val.get('total')} pts")
+            except Exception:
+                pass
         try:
             req_id = self._req_id
             self._req_id = max((self._req_id + 1) % 65536, REQ_ID_BASE)
