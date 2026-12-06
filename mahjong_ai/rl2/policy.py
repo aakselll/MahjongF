@@ -16,6 +16,7 @@ Choix de conception (cf. RL2.md, "pourquoi l'ancien RL divergeait") :
   optimise et on mesure la KL sur cette même distribution ; au déploiement on
   fait argmax (indépendant de T).
 """
+import contextlib
 import copy
 
 import torch
@@ -51,7 +52,7 @@ def masked_logits(logits, mask, temperature=1.0):
 
 class RLPolicy:
     def __init__(self, sl_path, device='cpu', train_blocks=3,
-                 temperature=1.0, init_from=None):
+                 temperature=1.0, init_from=None, rep_blocks=0):
         sd, cfg, ck = load_state_any(sl_path, device)
         self.arch = {'channels': cfg.get('channels', 256),
                      'n_blocks': cfg.get('n_blocks', 16)}
@@ -73,6 +74,15 @@ class RLPolicy:
 
         self.train_blocks = int(train_blocks)
         self._set_trainable()
+        # [RL3] blocs "rep" : juste AU-DESSUS du préfixe gelé et JUSQU'AU
+        # premier bloc PPO. Jamais optimisés par PPO (ils font partie du
+        # préfixe no_grad) ; ils reçoivent seulement le gradient auxiliaire
+        # (aux.rep_update) sous contexte rep_grad(). rep_blocks=0 -> inchangé.
+        self.rep_blocks = int(rep_blocks)
+        if self.rep_blocks > 0 and self.train_blocks < 0:
+            raise ValueError("rep_blocks > 0 incompatible avec "
+                             "train_blocks=-1 (tronc entier déjà PPO)")
+        self.first_rep = max(0, self.first_trainable - self.rep_blocks)
         self.net.eval()
 
     # -- gel partiel ----------------------------------------------------- #
@@ -97,6 +107,54 @@ class RLPolicy:
 
     def n_trainable(self):
         return sum(p.numel() for p in self.trainable_parameters())
+
+    # -- [RL3] blocs de représentation (gradient auxiliaire seulement) ------ #
+    def rep_parameters(self):
+        """Paramètres des blocs [first_rep, first_trainable) (requires_grad
+        False hors du contexte rep_grad : PPO / GNS / drift les ignorent)."""
+        out = []
+        for b in self.net.trunk.blocks[self.first_rep:self.first_trainable]:
+            out.extend(b.parameters())
+        return out
+
+    @contextlib.contextmanager
+    def rep_grad(self, enabled=True):
+        ps = self.rep_parameters() if enabled else []
+        for p in ps:
+            p.requires_grad = True
+        try:
+            yield
+        finally:
+            for p in ps:
+                p.requires_grad = False
+                p.grad = None
+
+    def rep_forward(self, x):
+        """Features (B, C, 34, 1) à la sortie des blocs rep. Préfixe gelé en
+        no_grad ; les blocs rep gardent le graphe si rep_grad est actif."""
+        t = self.net.trunk
+        x = x.unsqueeze(-1) if x.dim() == 3 else x
+        with torch.no_grad():
+            h = t.relu(t.bn_in(t.input_conv(x)))
+            for b in t.blocks[:self.first_rep]:
+                h = b(h)
+        for b in t.blocks[self.first_rep:self.first_trainable]:
+            h = b(h)
+        return h
+
+    def rep_drift(self):
+        """||theta_rep - theta_SL|| / ||theta_SL|| sur les blocs rep."""
+        if not self.rep_blocks:
+            return 0.0
+        num = den = 0.0
+        with torch.no_grad():
+            for b, r in zip(
+                    self.net.trunk.blocks[self.first_rep:self.first_trainable],
+                    self.ref.trunk.blocks[self.first_rep:self.first_trainable]):
+                for p, q in zip(b.parameters(), r.parameters()):
+                    num += float(((p - q) ** 2).sum())
+                    den += float((q ** 2).sum())
+        return (num / max(den, 1e-12)) ** 0.5
 
     def eval(self):          # BN figée quoi qu'il arrive
         self.net.eval()

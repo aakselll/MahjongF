@@ -62,6 +62,7 @@ class Runtime:
         if cfg.get('pool_include_sl'):
             pool.append(self.policy.ref)
         self.col.opp_pool = pool
+        self.col.collect_priv = bool(cfg.get('priv_labels', False))  # [RL3]
         if cfg.get('eval_opp'):
             self.col.opp_net = load_discard_net(path[cfg['eval_opp']], device)
         self.version = None

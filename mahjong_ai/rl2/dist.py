@@ -475,8 +475,14 @@ class RemoteCollector:
             self.hub.sync(None)
             self._synced = True
             return
+        # [RL3] les blocs "rep" (gradient auxiliaire) ne sont requires_grad
+        # que dans rep_grad() : il faut les envoyer aussi, sinon les workers
+        # jouent avec une politique périmée (off-policy silencieux).
+        rep_ids = {id(p) for p in policy.rep_parameters()} \
+            if hasattr(policy, 'rep_parameters') else set()
         state = {k: v.detach().cpu().clone()
-                 for k, v in policy.net.named_parameters() if v.requires_grad}
+                 for k, v in policy.net.named_parameters()
+                 if v.requires_grad or id(v) in rep_ids}
         self.hub.sync(tensors_to_bytes(state))
 
     def play(self, n_games, n_learner_seats=1, mode='train',

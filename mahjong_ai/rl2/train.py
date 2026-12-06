@@ -28,6 +28,7 @@ from mahjong_ai.rl2.collector import (
     payoff_summary)
 from mahjong_ai.rl2.advantage import AdvantageEstimator
 from mahjong_ai.rl2.update import ppo_update, measure
+from mahjong_ai.rl2.auxiliary import AuxHeads, rep_update, parse_weights, TASKS
 from mahjong_ai.rl2.evaluate import paired_eval
 from mahjong_ai.rl2.export import export
 from mahjong_ai.rl2.dist import (
@@ -137,8 +138,55 @@ def build_parser():
     p.add_argument('--max-strikes', type=int, default=3)
     p.add_argument('--final-export', default=None,
                    help="dossier où exporter le best au format SL")
+    # [RL3] signaux privilégiés : baseline informée + tâches auxiliaires
+    p.add_argument('--priv-baseline', action='store_true',
+                   help="capture l'état caché du simulateur (mains/attentes "
+                        "adverses) à chaque décision learner et l'ajoute à "
+                        "la baseline ridge (sans biais : fonction de l'état, "
+                        "jamais de l'action). ~1 ms/décision.")
+    p.add_argument('--aux-weight', type=float, default=0.0,
+                   help="> 0 : active les têtes auxiliaires (mains adverses, "
+                        "attentes, tenpai, rang final) entraînées en "
+                        "supervisé sur les features intermédiaires ; implique "
+                        "--priv-baseline. 0 = off (comportement rl2 inchangé)")
+    p.add_argument('--aux-tasks', default=None,
+                   help="poids par tâche, ex. 'oh=1,wt=1,tp=0.5,rk=0.2' "
+                        f"(tâches : {','.join(TASKS)} ; poids 0 = off)")
+    p.add_argument('--aux-hidden', type=int, default=256)
+    p.add_argument('--aux-head-lr', type=float, default=1e-3,
+                   help="lr des têtes auxiliaires (initialisées au hasard)")
+    p.add_argument('--aux-warmup', type=int, default=10,
+                   help="updates où SEULES les têtes apprennent (tronc "
+                        "intact) : sonde de ce que le SL encode déjà, et "
+                        "évite qu'une tête aléatoire déforme le tronc")
+    p.add_argument('--rep-blocks', type=int, default=0,
+                   help="nb de blocs juste sous les blocs PPO entraînés par "
+                        "le gradient AUXILIAIRE seulement (jamais par PPO). "
+                        "0 = têtes seules (sonde)")
+    p.add_argument('--rep-lr', type=float, default=3e-6)
+    p.add_argument('--rep-epochs', type=int, default=1)
+    p.add_argument('--rep-kl', type=float, default=1.0,
+                   help="poids de la distillation KL(pi_avant||pi_après) qui "
+                        "préserve le comportement pendant l'étape rep")
+    p.add_argument('--rep-kl-max', type=float, default=0.005,
+                   help="arrêt anticipé de l'étape rep si KL > 1.5x ceci")
     add_dist_args(p)
     return p
+
+
+def _aux_str(rm, policy):
+    """[RL3] segment de log : gain hors-échantillon par tâche (fraction
+    d'incertitude retirée vs prédicteur constant), KL de préservation,
+    étapes et dérive des blocs rep. W = échauffement (têtes seules)."""
+    if not rm:
+        return ''
+    g = ' '.join(f"{k}=" + ('n/a' if v != v else '<-9' if v < -9
+                            else format(v, '+.3f'))
+                 for k, v in rm['gain'].items())
+    tag = 'W' if rm['heads_only'] else ('*' if rm['stopped'] else '')
+    rd = '' if rm['heads_only'] else (
+        f" klT={rm['kl_t']:.4f} rd={policy.rep_drift():.1e}")
+    return f" aux[{g}{rd} st={rm['steps']}{tag}]"
 
 
 def significantly_worse(delta, se, sigma):
@@ -202,13 +250,19 @@ def _train(args, ctx):
     np.random.seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
 
+    use_aux = args.aux_weight > 0
+    use_priv = args.priv_baseline or use_aux
+    if args.rep_blocks > 0 and not use_aux:
+        raise SystemExit("--rep-blocks exige --aux-weight > 0")
     policy = RLPolicy(args.sl_discard, dev, train_blocks=args.train_blocks,
-                      temperature=args.temperature, init_from=args.resume)
+                      temperature=args.temperature, init_from=args.resume,
+                      rep_blocks=args.rep_blocks)
     if args.opponent_discard and args.learner_seats >= 4:
         raise SystemExit("--opponent-discard exige --learner-seats < 4 "
                          "(avec 4 sièges appris il n'y a pas d'adversaire)")
     adv = AdvantageEstimator(rho=args.rho, use_baseline=not args.no_baseline,
-                             ctrl_momentum=args.ctrl_momentum)
+                             ctrl_momentum=args.ctrl_momentum,
+                             priv=use_priv)
     hub, procs = None, []
     if args.serve:
         opp = args.opponent_discard or []
@@ -224,6 +278,7 @@ def _train(args, ctx):
                'reward_mode': args.reward_mode,
                'pool': [f'pool{i}' for i in range(len(opp))],
                'pool_include_sl': bool(opp and args.opp_include_sl),
+               'priv_labels': bool(use_priv),
                'eval_opp': None}
         hub, col, procs = launch_hub(args, files, cfg, args.reward_mode,
                                      args.seed)
@@ -245,6 +300,7 @@ def _train(args, ctx):
                   f"{args.opponent_discard}"
                   f"{' + SL de départ' if args.opp_include_sl else ''}",
                   flush=True)
+        col.collect_priv = use_priv             # [RL3]
         col.pfsp_frac = args.pfsp_frac          # [T3]
         col.opp_window = args.opp_window
         if args.danger_head:                    # [T2]
@@ -253,6 +309,35 @@ def _train(args, ctx):
 
     def new_opt(lr):
         return torch.optim.Adam(policy.trainable_parameters(), lr=lr)
+
+    # [RL3] têtes auxiliaires + optimiseur de représentation (séparé de PPO)
+    aux, opt_rep, aux_w = None, None, {}
+    if use_aux:
+        aux_w = parse_weights(args.aux_tasks)
+        aux = AuxHeads(policy.arch['channels'], args.aux_hidden,
+                       tasks=[k for k in TASKS if k in aux_w]).to(dev)
+        if args.resume:
+            ck_r = torch.load(args.resume, map_location=dev,
+                              weights_only=False)
+            if isinstance(ck_r, dict) and 'aux' in ck_r:
+                try:
+                    aux.load_state_dict(ck_r['aux'])
+                    print("[rl3] têtes auxiliaires reprises", flush=True)
+                except Exception as e:           # config de tâches changée
+                    print(f"[rl3] têtes auxiliaires NON reprises ({e})",
+                          flush=True)
+        groups = [{'params': list(aux.parameters()), 'lr': args.aux_head_lr}]
+        if policy.rep_parameters():
+            groups.append({'params': policy.rep_parameters(),
+                           'lr': args.rep_lr})
+        opt_rep = torch.optim.Adam(groups)
+
+    def save_ck(path, **kw):
+        if aux is not None:
+            kw['aux'] = {k: v.detach().cpu().clone()
+                         for k, v in aux.state_dict().items()}
+            kw['aux_cfg'] = aux.config()
+        policy.save(path, **kw)
 
     lr = args.lr
     opt = new_opt(lr)
@@ -270,7 +355,8 @@ def _train(args, ctx):
     print(f"[rl2] dev={dev} params entraînables={policy.n_trainable():,} "
           f"(blocs {policy.first_trainable}..{policy.arch['n_blocks']-1}+tête) "
           f"lr={lr:g} T={args.temperature} reward={col.reward_mode} "
-          f"pfsp={args.pfsp_frac:g} ctrl={args.ctrl_frac:g}",
+          f"pfsp={args.pfsp_frac:g} ctrl={args.ctrl_frac:g}"
+          f"{f' | RL3 priv={use_priv} aux={sorted(aux_w)} rep_blocks={args.rep_blocks}' if use_priv else ''}",
           flush=True)
 
     t0 = time.time()
@@ -292,6 +378,13 @@ def _train(args, ctx):
                        target_kl=args.target_kl, beta_ref=beta,
                        ent_coef=args.ent_coef, grad_clip=args.grad_clip,
                        measure_gns=args.measure_gns)
+        rm = None
+        if aux is not None:                                       # [RL3]
+            rm = rep_update(policy, aux, opt_rep, batch, dev, aux_w,
+                            aux_weight=args.aux_weight,
+                            kl_weight=args.rep_kl, kl_max=args.rep_kl_max,
+                            epochs=args.rep_epochs, minibatch=args.minibatch,
+                            heads_only=(upd <= args.aux_warmup))
         if hub is not None:
             col.sync(policy)           # publie les nouveaux poids aux workers
         t_upd = time.time() - tu0
@@ -323,7 +416,7 @@ def _train(args, ctx):
               f"clip={m['clip']:.2f} gn={m['gnorm']:.2f} "
               f"steps={m['n_steps']}{'*' if m['early_stop'] else ''} "
               f"beta={beta:.3g} drift={policy.weight_drift():.2e}"
-              f"{gns_s} "
+              f"{gns_s}{_aux_str(rm, policy)} "
               f"[collecte {t_col:.0f}s"
               f"{f' | ctrl {t_ctrl:.0f}s' if t_ctrl else ''}"
               f" | build {t_build:.1f}s | update {t_upd:.0f}s "
@@ -342,7 +435,7 @@ def _train(args, ctx):
             stop0_streak = 0
 
         if args.save_every and upd % args.save_every == 0:
-            policy.save(os.path.join(args.output_dir, 'latest.pt'), step=upd)
+            save_ck(os.path.join(args.output_dir, 'latest.pt'), step=upd)
 
         if upd % args.eval_every == 0:
             ev = paired_eval(col, args.eval_games,
@@ -369,7 +462,7 @@ def _train(args, ctx):
                 print(f"[T5] {args.kl_relax_streak} évals positives "
                       f"consécutives -> kl-target={kl_target:g} "
                       f"(région de confiance élargie)", flush=True)
-            policy.save(os.path.join(args.output_dir, 'latest.pt'), step=upd)
+            save_ck(os.path.join(args.output_dir, 'latest.pt'), step=upd)
             if significantly_worse(d, se, args.rollback_sigma):
                 strikes += 1
                 print(f"[GARDE-FOU] significativement PIRE que le SL "
@@ -386,7 +479,7 @@ def _train(args, ctx):
             elif d > best_delta:
                 best_delta = d
                 best_sd = policy.state_dict()
-                policy.save(os.path.join(args.output_dir, 'best.pt'),
+                save_ck(os.path.join(args.output_dir, 'best.pt'),
                             step=upd, delta_rank=d, se=se)
                 print(f"[BEST] delta={d:+.3f} sauvegardé", flush=True)
 

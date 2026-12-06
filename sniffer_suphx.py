@@ -64,7 +64,7 @@ INITIAL_WALL_SIZE = 70
 COPIES_PER_TILE = 4
 
 # CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/tonpusen_red_run1_ex")
-CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export1")
+CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export_new_sl")
 USE_SL = os.environ.get("SL_ENABLE", "1") == "1"
 USE_LOOKAHEAD = os.environ.get("SL_USE_LOOKAHEAD", "1") == "1"
 

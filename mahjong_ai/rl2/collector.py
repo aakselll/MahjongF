@@ -32,6 +32,7 @@ from mahjong_ai.envs.multi_agent import (
 from mahjong_ai.training.game_env import (
     GameEnv, PredictorHolder, RANK_REWARDS)
 from mahjong_ai.rl2.policy import masked_logits, NEG
+from mahjong_ai.rl2.priv import extract as extract_priv
 from mahjong_ai.agents.suphx_cnn import build_model, N_CHANNELS
 
 FROZEN_HEADS = ['riichi', 'chow', 'pong', 'kong']
@@ -182,6 +183,9 @@ class Collector:
         # load_danger_head(). Passe en forward sur le TRONC SL figé
         # (policy.ref), comme à l'entraînement de la tête.
         self.danger_head = None
+        # [RL3] capture des signaux privilégiés (mains/attentes adverses)
+        # sur chaque décision learner, AVANT l'action. Coût ~1 ms/décision.
+        self.collect_priv = False
 
     # ------------------------------------------------------------------ #
     def _opp_weight(self, idx):
@@ -289,13 +293,18 @@ class Collector:
                 slot = active[p]
                 a, ex, dng = actions[p]
                 if ex is not None and collect:
-                    slot.trans.append({
+                    tr = {
                         'seat': slot.req['seat'], 'round': slot.round_idx,
                         'obs': np.asarray(slot.req['obs'], dtype=np.float16),
                         'mask': np.asarray(slot.req['mask'],
                                            dtype=np.float16),
                         'action': int(a), 'logp_all': ex,
-                        'danger': dng})
+                        'danger': dng}
+                    if self.collect_priv:
+                        tr['priv'], tr['aux'] = extract_priv(
+                            slot.env.round_env, slot.req['seat'],
+                            slot.req['mask'])
+                    slot.trans.append(tr)
                 res = slot.env.step(int(a))
                 if self._after_step(slot, res):
                     done.append(self._episode(slot))

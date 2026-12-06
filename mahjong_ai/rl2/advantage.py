@@ -46,6 +46,7 @@ import numpy as np
 from mahjong_ai.envs.suphx_features import _OFFSET
 from mahjong_ai.envs.tiles import shanten_of
 from mahjong_ai.rl2.collector import ROUND_FEAT_DIM
+from mahjong_ai.rl2.priv import PRIV_DIM
 
 _O = _OFFSET
 DEC_FEAT_DIM = 10          # 8 historiques + dora_ind_visible + hand_pairs
@@ -142,7 +143,11 @@ class RidgeBaseline:
 class AdvantageEstimator:
     def __init__(self, rho=0.0, adv_clip=4.0, scale_momentum=0.9,
                  window=60000, lam=50.0, use_baseline=True,
-                 ctrl_momentum=0.9):
+                 ctrl_momentum=0.9, priv=False):
+        # [RL3] priv=True : la baseline reçoit les features privilégiées
+        # (état caché au moment de la décision, jamais l'action -> sans
+        # biais) et le batch porte les labels auxiliaires.
+        self.priv = bool(priv)
         self.rho, self.adv_clip = rho, adv_clip
         self.scale_momentum = scale_momentum
         self.baseline = RidgeBaseline(window=window, lam=lam)
@@ -202,6 +207,7 @@ class AdvantageEstimator:
 
     def build(self, episodes):
         obs, mask, act, lp_old, G, feats, ctrl = [], [], [], [], [], [], []
+        aux_l = {'oh': [], 'wt': [], 'tp': [], 'rk': [], 'valid': []}
         rank_sum, n_games = 0.0, 0
         for ep in episodes:
             Gr = self._round_returns(ep)
@@ -216,12 +222,24 @@ class AdvantageEstimator:
                 act.append(t['action'])
                 lp_old.append(t['logp_all'])
                 G.append(Gr[key])
-                feats.append(np.concatenate([
-                    ep['round_ctx'][key],
-                    np.array([grp_ctx.get(key, 0.0)], np.float32),
-                    decision_features(t['obs']),
-                    np.asarray(t.get('danger') or (0.0, 0.0),
-                               np.float32)]))
+                f = [ep['round_ctx'][key],
+                     np.array([grp_ctx.get(key, 0.0)], np.float32),
+                     decision_features(t['obs']),
+                     np.asarray(t.get('danger') or (0.0, 0.0), np.float32)]
+                if self.priv:                                    # [RL3]
+                    pv = t.get('priv')
+                    f.append(np.zeros(PRIV_DIM, np.float32) if pv is None
+                             else np.asarray(pv, np.float32))
+                    ax = t.get('aux')
+                    aux_l['valid'].append(ax is not None)
+                    aux_l['oh'].append(ax['oh'] if ax is not None
+                                       else np.zeros((3, 34), np.uint8))
+                    aux_l['wt'].append(ax['wt'] if ax is not None
+                                       else np.zeros(34, np.uint8))
+                    aux_l['tp'].append(ax['tp'] if ax is not None
+                                       else np.zeros(3, np.uint8))
+                    aux_l['rk'].append(int(ep['final_rank'][t['seat']]) - 1)
+                feats.append(np.concatenate(f))
                 c = ctrl_r.get(key)
                 ctrl.append(np.nan if c is None else float(c))
         if not obs:
@@ -256,7 +274,14 @@ class AdvantageEstimator:
         A_n = np.clip(A / self.adv_scale, -self.adv_clip, self.adv_clip)
         # EV totale (headline) : variance restante vs G BRUT (avant contrôle)
         ev_tot = 1.0 - float(A.var()) / max(float(G.var()), 1e-8)
+        aux_b = None
+        if self.priv and any(aux_l['valid']):                   # [RL3]
+            aux_b = {'oh': np.stack(aux_l['oh']), 'wt': np.stack(aux_l['wt']),
+                     'tp': np.stack(aux_l['tp']),
+                     'rk': np.asarray(aux_l['rk'], np.int64),
+                     'valid': np.asarray(aux_l['valid'], bool)}
         return {
+            'aux': aux_b,
             'obs': np.stack(obs), 'mask': np.stack(mask),
             'action': np.asarray(act, np.int64),
             'logp_old_all': np.stack(lp_old).astype(np.float32),
