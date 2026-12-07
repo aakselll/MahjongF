@@ -1,0 +1,395 @@
+"""Oracle-guided PPO fine-tuning, reusing RL2's on-policy safeguards.
+
+The actor receives simulator-only oracle planes on a scheduled curriculum.
+All evaluation and deployment paths use gamma=0.
+"""
+import argparse
+import os
+import time
+
+import numpy as np
+import torch
+
+from mahjong_ai.agents.suphx_cnn import N_CHANNELS
+from mahjong_ai.rl2.advantage import AdvantageEstimator
+from mahjong_ai.rl2.collector import load_grp, load_heads
+from mahjong_ai.rl2.evaluate import paired_eval
+from mahjong_ai.rl2.dist import (
+    HEAD_NAMES, add_dist_args, launch_hub, stop_local_workers,
+)
+from mahjong_ai.rl2.update import measure, ppo_update
+from mahjong_ai.rl2_oracle.collector import OracleCollector
+from mahjong_ai.rl2_oracle.policy import (
+    ORACLE_INPUT_CHANNELS, OracleRLPolicy, _checkpoint_state,
+)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description='RL2 PPO avec guidage oracle du simulateur')
+    parser.add_argument('--sl-discard', required=True)
+    parser.add_argument('--sl-frozen', required=True)
+    parser.add_argument('--grp-checkpoint', default=None)
+    parser.add_argument('--output-dir', required=True)
+    parser.add_argument('--resume', default=None)
+    parser.add_argument('--final-export', default=None,
+                        help='fichier discard.pt standard, sans canaux oracle')
+    parser.add_argument('--device', default='auto')
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument(
+        '--n-envs', type=int, default=16,
+        help='parties locales entrelacées; en distribué utiliser '
+             '--worker-n-envs')
+    parser.add_argument('--games-per-update', type=int, default=96)
+    parser.add_argument('--total-updates', type=int, default=2000)
+    parser.add_argument('--learner-seats', type=int, default=1,
+                        choices=[1, 2, 3, 4])
+    parser.add_argument('--temperature', type=float, default=0.8)
+    parser.add_argument('--reward-mode', choices=['grp', 'score', 'rank'],
+                        default='grp')
+    parser.add_argument('--rho', type=float, default=0.0)
+    parser.add_argument('--no-baseline', action='store_true')
+    parser.add_argument('--train-blocks', type=int, default=3,
+                        help='blocs résiduels PPO entraînables; -1 = tous')
+    parser.add_argument('--lr', type=float, default=3e-6)
+    parser.add_argument('--epochs', type=int, default=2)
+    parser.add_argument('--minibatch', type=int, default=1024)
+    parser.add_argument('--clip-eps', type=float, default=0.1)
+    parser.add_argument('--target-kl', type=float, default=0.003)
+    parser.add_argument('--beta-ref', type=float, default=0.1)
+    parser.add_argument('--kl-target', type=float, default=0.01)
+    parser.add_argument('--beta-min', type=float, default=0.01)
+    parser.add_argument('--beta-factor', type=float, default=2.0)
+    parser.add_argument('--ent-coef', type=float, default=0.0)
+    parser.add_argument('--grad-clip', type=float, default=0.5)
+    parser.add_argument('--save-every', type=int, default=20)
+    parser.add_argument('--eval-every', type=int, default=20)
+    parser.add_argument('--eval-games', type=int, default=400)
+    parser.add_argument('--rollback-sigma', type=float, default=2.0)
+    parser.add_argument('--max-strikes', type=int, default=3)
+    parser.add_argument('--oracle-frac', type=float, default=0.30,
+                        help='fraction initial updates with gamma=1')
+    parser.add_argument('--transition-frac', type=float, default=0.40,
+                        help='fraction of updates annealing gamma from 1 to 0')
+    parser.add_argument('--oracle-init', choices=['zero', 'kaiming'],
+                        default='zero',
+                        help='zero preserves the exact SL policy at step 0')
+    parser.add_argument('--oracle-init-scale', type=float, default=0.25)
+    return add_dist_args(parser)
+
+
+def oracle_gamma(update, total_updates, oracle_frac, transition_frac):
+    """Suphx-style schedule; update is 1-based, evaluation always uses zero."""
+    if total_updates < 1:
+        raise ValueError('total_updates must be positive')
+    if (oracle_frac < 0.0 or transition_frac < 0.0
+            or oracle_frac + transition_frac >= 1.0):
+        raise ValueError(
+            'oracle-frac and transition-frac must be non-negative and '
+            'sum to less than 1')
+    step = max(0, int(update) - 1)
+    phase1_end = max(1, int(total_updates * oracle_frac))
+    phase2_end = max(phase1_end + 1,
+                     int(total_updates * (oracle_frac + transition_frac)))
+    if step < phase1_end:
+        return 1.0
+    if step < phase2_end:
+        return max(0.0, 1.0 - (step - phase1_end)
+                   / (phase2_end - phase1_end))
+    return 0.0
+
+
+def _deployment_batch(batch):
+    obs = np.asarray(batch['obs']).copy()
+    if obs.ndim != 3 or obs.shape[1] != ORACLE_INPUT_CHANNELS:
+        raise ValueError(
+            f'expected batch observations with {ORACLE_INPUT_CHANNELS} '
+            f'channels, got {obs.shape}')
+    obs[:, N_CHANNELS:, :] = 0
+    return {'obs': obs, 'mask': batch['mask']}
+
+
+def _rank_of_learners(episodes):
+    return float(np.mean([
+        episode['final_rank'][seat]
+        for episode in episodes for seat in episode['learners']
+    ]))
+
+
+def _significantly_worse(delta, se, sigma):
+    return delta + sigma * se < 0
+
+
+def train(args):
+    ctx = {}
+    try:
+        return _train(args, ctx)
+    finally:
+        if ctx.get('hub') is not None:
+            ctx['hub'].close()
+            stop_local_workers(ctx.get('procs', []))
+
+
+def _train(args, ctx):
+    if args.total_updates < 1:
+        raise SystemExit('--total-updates doit être positif')
+    if args.eval_every < 0 or args.save_every < 0:
+        raise SystemExit('--eval-every et --save-every doivent être >= 0')
+    if (args.oracle_frac < 0.0 or args.transition_frac < 0.0
+            or args.oracle_frac + args.transition_frac >= 1.0):
+        raise SystemExit(
+            '--oracle-frac et --transition-frac doivent être positifs '
+            'et leur somme strictement inférieure à 1')
+    if not args.resume and any(
+            os.path.exists(os.path.join(args.output_dir, name))
+            for name in ('latest.pt', 'best.pt')):
+        raise SystemExit(
+            'le dossier contient déjà latest.pt ou best.pt; choisir un '
+            'nouveau --output-dir ou reprendre avec --resume')
+
+    device = ('cuda' if torch.cuda.is_available() else 'cpu') \
+        if args.device == 'auto' else args.device
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    policy = OracleRLPolicy(
+        args.sl_discard, device, train_blocks=args.train_blocks,
+        temperature=args.temperature, init_from=args.resume,
+        oracle_init=args.oracle_init,
+        oracle_scale=args.oracle_init_scale)
+    reward_mode = args.reward_mode
+    if reward_mode == 'grp' and not args.grp_checkpoint:
+        print("[oracle] pas de GRP -> reward_mode 'score'", flush=True)
+        reward_mode = 'score'
+    if (reward_mode == 'grp' and args.grp_checkpoint
+            and not os.path.isfile(args.grp_checkpoint)):
+        raise SystemExit(
+            f"checkpoint GRP introuvable : {args.grp_checkpoint}")
+
+    hub = None
+    if args.serve:
+        files = {
+            'sl_discard': args.sl_discard,
+            'init_policy': args.resume,
+            'grp': args.grp_checkpoint if reward_mode == 'grp' else None,
+        }
+        for head in HEAD_NAMES:
+            files[head] = os.path.join(args.sl_frozen, f'{head}.pt')
+        cfg = {
+            'oracle_rl2': True,
+            'train_blocks': args.train_blocks,
+            'temperature': args.temperature,
+            'reward_mode': reward_mode,
+            'oracle_init': args.oracle_init,
+            'oracle_init_scale': args.oracle_init_scale,
+        }
+        hub, collector, procs = launch_hub(
+            args, files, cfg, reward_mode, base_seed=args.seed)
+        ctx['hub'], ctx['procs'] = hub, procs
+        collector.sync(policy)
+    else:
+        heads = load_heads(args.sl_frozen, device)
+        grp = (load_grp(args.grp_checkpoint, device)
+               if reward_mode == 'grp' else None)
+        collector = OracleCollector(
+            policy, heads, grp=grp, n_envs=args.n_envs, seed=args.seed,
+            reward_mode=reward_mode, device=device)
+    advantage = AdvantageEstimator(
+        rho=args.rho, use_baseline=not args.no_baseline)
+
+    start_step = 0
+    beta = args.beta_ref
+    lr = args.lr
+    best_sd = policy.state_dict()
+    best_delta = 0.0
+    if args.resume:
+        _, resume_ckpt = _checkpoint_state(args.resume, device)
+        start_step = int(resume_ckpt.get('step', 0))
+        beta = float(resume_ckpt.get('beta_ref_current', beta))
+        lr = float(resume_ckpt.get('lr_current', lr))
+        best_delta = float(resume_ckpt.get(
+            'best_delta', resume_ckpt.get('delta_rank', 0.0)))
+        best_path = os.path.join(args.output_dir, 'best.pt')
+        if os.path.isfile(best_path):
+            best_sd, best_ckpt = _checkpoint_state(best_path, device)
+            best_delta = max(
+                best_delta, float(best_ckpt.get('delta_rank', 0.0)))
+        if start_step >= args.total_updates:
+            raise SystemExit(
+                f'checkpoint step={start_step} atteint/dépasse '
+                f'--total-updates={args.total_updates}')
+
+    optimizer = torch.optim.Adam(policy.trainable_parameters(), lr=lr)
+    strikes = 0
+    cache = {}
+    oracle_eval_cache = {}
+
+    def save_checkpoint(path, step, **extra):
+        policy.save(
+            path, step=step, beta_ref_current=beta, lr_current=lr,
+            best_delta=best_delta, **extra)
+
+    print(f'[rl2-oracle] device={device} '
+          f'trainable={policy.n_trainable():,} '
+          f'(PPO blocks {policy.first_trainable}..'
+          f'{policy.arch["n_blocks"] - 1} + head; oracle input slice) '
+          f'lr={lr:g} T={args.temperature} reward={collector.reward_mode} '
+          f'updates={start_step}/{args.total_updates}', flush=True)
+
+    if start_step == 0:
+        save_checkpoint(os.path.join(args.output_dir, 'latest.pt'), 0)
+
+    for update in range(start_step + 1, args.total_updates + 1):
+        gamma = oracle_gamma(update, args.total_updates,
+                             args.oracle_frac, args.transition_frac)
+        collector.set_oracle_gamma(gamma)
+        update_started = time.perf_counter()
+        stage_started = time.perf_counter()
+        episodes = collector.play(
+            args.games_per_update, args.learner_seats, mode='train')
+        collect_s = time.perf_counter() - stage_started
+
+        stage_started = time.perf_counter()
+        batch = advantage.build(episodes)
+        build_s = time.perf_counter() - stage_started
+        if batch is None:
+            print(f'[oracle] update {update}: batch vide, ignoré '
+                  f'[collecte {collect_s:.1f}s | build {build_s:.1f}s '
+                  f'| total {time.perf_counter() - update_started:.1f}s]',
+                  flush=True)
+            continue
+
+        stage_started = time.perf_counter()
+        metrics = ppo_update(
+            policy, optimizer, batch, device, epochs=args.epochs,
+            minibatch=args.minibatch, clip_eps=args.clip_eps,
+            target_kl=args.target_kl, beta_ref=beta,
+            ent_coef=args.ent_coef, grad_clip=args.grad_clip)
+        ppo_s = time.perf_counter() - stage_started
+        sync_s = 0.0
+        if hub is not None:
+            stage_started = time.perf_counter()
+            collector.sync(policy)
+            sync_s = time.perf_counter() - stage_started
+        if metrics is None:
+            print(f'[oracle] update {update}: pas assez de décisions '
+                  f'({batch["info"]["n"]}), ignoré '
+                  f'[collecte {collect_s:.1f}s | build {build_s:.1f}s '
+                  f'| PPO {ppo_s:.1f}s | sync {sync_s:.1f}s '
+                  f'| total {time.perf_counter() - update_started:.1f}s]',
+                  flush=True)
+            continue
+
+        stage_started = time.perf_counter()
+        deploy_metrics = measure(
+            policy, _deployment_batch(batch), device, max_n=4096)
+        if deploy_metrics['kl_ref'] > 1.5 * args.kl_target:
+            beta = min(beta * args.beta_factor, 100.0)
+        elif deploy_metrics['kl_ref'] < args.kl_target / 1.5:
+            beta = max(beta / args.beta_factor, args.beta_min)
+
+        info = batch['info']
+        drift = policy.weight_drift()
+        measure_s = time.perf_counter() - stage_started
+        total_s = time.perf_counter() - update_started
+        print(
+            f'[upd {update:4d}] gamma={gamma:.3f} n={info["n"]} '
+            f'rk={_rank_of_learners(episodes):.2f} '
+            f'G.sd={info["g_std"]:.2f} ev={info["ev"]:+.3f} '
+            f'klold={metrics["kl_old"]:.4f} '
+            f'klSL0={deploy_metrics["kl_ref"]:.4f} '
+            f'agree0={deploy_metrics["sl_agree"]:.3f} '
+            f'H0={deploy_metrics["entropy"]:.3f} '
+            f'clip={metrics["clip"]:.2f} gn={metrics["gnorm"]:.2f} '
+            f'steps={metrics["n_steps"]}'
+            f'{"*" if metrics["early_stop"] else ""} '
+            f'beta={beta:.3g} drift={drift:.2e} '
+            f'{"workers=" + str(hub.n_workers()) + " " if hub else ""}'
+            f'[temps collecte={collect_s:.1f}s build={build_s:.1f}s '
+            f'PPO={ppo_s:.1f}s sync={sync_s:.1f}s '
+            f'mesure={measure_s:.1f}s total={total_s:.1f}s]', flush=True)
+
+        if args.save_every and update % args.save_every == 0:
+            save_checkpoint(
+                os.path.join(args.output_dir, 'latest.pt'), update)
+
+        if args.eval_every and update % args.eval_every == 0:
+            seed_base = 20_000_000 + update * 1000
+            eval_started = time.perf_counter()
+            oracle_evaluation = paired_eval(
+                collector, args.eval_games, seed_base=seed_base,
+                cache=oracle_eval_cache, oracle_gamma=1.0)
+            oracle_eval_s = time.perf_counter() - eval_started
+            oracle_delta = oracle_evaluation['delta_rank']
+            oracle_se = oracle_evaluation['se']
+            print(
+                f'[EVAL-ORACLE {update}] '
+                f'rank cand={oracle_evaluation["rank_cand"]:.3f} '
+                f'SL={oracle_evaluation["rank_sl"]:.3f} '
+                f'delta={oracle_delta:+.3f}+-{oracle_se:.3f} '
+                f'(IC95 [{oracle_delta - 1.96 * oracle_se:+.3f},'
+                f'{oracle_delta + 1.96 * oracle_se:+.3f}]) '
+                f'identiques={oracle_evaluation["identical"]} '
+                f'temps={oracle_eval_s:.1f}s', flush=True)
+
+            eval_started = time.perf_counter()
+            evaluation = paired_eval(
+                collector, args.eval_games,
+                seed_base=seed_base, cache=cache, oracle_gamma=0.0)
+            eval0_s = time.perf_counter() - eval_started
+            delta, se = evaluation['delta_rank'], evaluation['se']
+            print(
+                f'[EVAL0 {update}] rank cand={evaluation["rank_cand"]:.3f} '
+                f'SL={evaluation["rank_sl"]:.3f} '
+                f'delta={delta:+.3f}+-{se:.3f} '
+                f'(IC95 [{delta - 1.96 * se:+.3f},'
+                f'{delta + 1.96 * se:+.3f}]) '
+                f'identiques={evaluation["identical"]} '
+                f'temps={eval0_s:.1f}s', flush=True)
+            if delta > best_delta:
+                best_delta = delta
+                best_sd = policy.state_dict()
+                save_checkpoint(
+                    os.path.join(args.output_dir, 'best.pt'), update,
+                    delta_rank=delta, se=se)
+                print(f'[BEST] delta={delta:+.3f} sauvegardé', flush=True)
+            elif _significantly_worse(delta, se, args.rollback_sigma):
+                strikes += 1
+                print(
+                    f'[GARDE-FOU] candidat significativement pire que '
+                    f'le SL (strike {strikes}/{args.max_strikes}) : '
+                    f'rollback sur best, lr / 2', flush=True)
+                policy.load_state_dict(best_sd)
+                if hub is not None:
+                    collector.sync(policy)
+                lr *= 0.5
+                optimizer = torch.optim.Adam(
+                    policy.trainable_parameters(), lr=lr)
+                if strikes >= args.max_strikes:
+                    save_checkpoint(
+                        os.path.join(args.output_dir, 'latest.pt'), update)
+                    print('[GARDE-FOU] arrêt après trop de strikes',
+                          flush=True)
+                    break
+            save_checkpoint(
+                os.path.join(args.output_dir, 'latest.pt'), update)
+
+    if args.final_export:
+        best_path = os.path.join(args.output_dir, 'best.pt')
+        if os.path.isfile(best_path):
+            best_state, best_ckpt = _checkpoint_state(best_path, 'cpu')
+            policy.export_visible(
+                args.final_export, best_state, step=best_ckpt.get('step'))
+        else:
+            print('[oracle] aucun best.pt (aucun gain positif confirmé) : '
+                  'pas d’export candidat', flush=True)
+    return policy
+
+
+def main():
+    train(build_parser().parse_args())
+
+
+if __name__ == '__main__':
+    main()

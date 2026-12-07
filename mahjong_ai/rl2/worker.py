@@ -33,7 +33,6 @@ class Runtime:
     """Collector + policy construits depuis les fichiers du learner."""
 
     def __init__(self, files, cfg, cache_dir, device, n_envs, seed):
-        from mahjong_ai.rl2.policy import RLPolicy
         from mahjong_ai.rl2.collector import (
             Collector, load_heads, load_grp, load_discard_net)
         self.device = device
@@ -48,16 +47,31 @@ class Runtime:
                 dst = os.path.join(work, f'{h}.pt')
                 if not os.path.isfile(dst):
                     shutil.copy2(path[h], dst)
-        self.policy = RLPolicy(path['sl_discard'], device,
-                               train_blocks=cfg['train_blocks'],
-                               temperature=cfg['temperature'],
-                               init_from=path.get('init_policy'))
+        if cfg.get('oracle_rl2'):
+            from mahjong_ai.rl2_oracle.collector import OracleCollector
+            from mahjong_ai.rl2_oracle.policy import OracleRLPolicy
+            self.policy = OracleRLPolicy(
+                path['sl_discard'], device,
+                train_blocks=cfg['train_blocks'],
+                temperature=cfg['temperature'],
+                init_from=path.get('init_policy'),
+                oracle_init=cfg.get('oracle_init', 'zero'),
+                oracle_scale=cfg.get('oracle_init_scale', 0.25))
+            collector_type = OracleCollector
+        else:
+            from mahjong_ai.rl2.policy import RLPolicy
+            self.policy = RLPolicy(
+                path['sl_discard'], device,
+                train_blocks=cfg['train_blocks'],
+                temperature=cfg['temperature'],
+                init_from=path.get('init_policy'))
+            collector_type = Collector
         heads = load_heads(work, device)
         grp = (load_grp(path['grp'], device)
                if cfg['reward_mode'] == 'grp' and 'grp' in path else None)
-        self.col = Collector(self.policy, heads, grp=grp, n_envs=n_envs,
-                             seed=seed, reward_mode=cfg['reward_mode'],
-                             device=device)
+        self.col = collector_type(
+            self.policy, heads, grp=grp, n_envs=n_envs,
+            seed=seed, reward_mode=cfg['reward_mode'], device=device)
         pool = [load_discard_net(path[n], device) for n in cfg.get('pool', [])]
         if cfg.get('pool_include_sl'):
             pool.append(self.policy.ref)
@@ -81,9 +95,13 @@ class Runtime:
     def run(self, task):
         n = len(task['seeds'])
         if task['kind'] == 'train':
+            if hasattr(self.col, 'set_oracle_gamma'):
+                self.col.set_oracle_gamma(task.get('oracle_gamma', 1.0))
             eps = self.col.play(n, task['n_learner_seats'], mode='train',
                                 seeds=task['seeds'])
             return eps
+        if hasattr(self.col, 'set_eval_oracle_gamma'):
+            self.col.set_eval_oracle_gamma(task.get('oracle_gamma', 0.0))
         eps = self.col.play(n, mode='eval', learner_net=task['learner_net'],
                             seeds=task['seeds'], seats=task['seats'])
         return [trim_episode(e, keep_rounds=task.get('keep_rounds', False))

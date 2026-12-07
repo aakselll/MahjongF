@@ -66,6 +66,14 @@ Le GRP n'altère pas les dynamiques (récompenses seules, inutilisées à
 l'éval) mais on le passe identique à la run de référence, par prudence.
 Si la porte passe, l'intégration définitive du blend dans l'agent de
 déploiement suivra (patch séparé, (τ, λ) gelés).
+
+[ÉTAPE 3b - source wt] --danger-source wt remplace la tête danger
+supervisée par la tête wt AUXILIAIRE du run RL3 (rl2.train --aux-weight>0,
+clé 'aux' du checkpoint) : même porte pré-enregistrée, même appariement,
+le bras baseline reste la réplique exacte d'eval_matchup. La calibration
+(température) est ajustée à chaud sur le fold val des shards danger et
+copiée dans results.json ('wt_calib'). Passer à --train-blocks /
+--rep-blocks les MÊMES valeurs que le run RL3 (features rep_forward).
 """
 import argparse
 import json
@@ -84,7 +92,14 @@ REF_MR = 2.484        # référence pré-enregistrée (384p, seed 777, argmax,
 
 
 class DangerBlendAgent(PPOAgent):
-    """PPOAgent + tête danger : argmax SL reranké sur les quasi-égalités.
+    """PPOAgent + source de danger : argmax SL reranké sur les quasi-égalités.
+
+    Deux sources possibles :
+      * danger_head_path (défaut) : tête danger supervisée de
+        train_danger_head, sur le tronc SL figé de l'agent ;
+      * danger_source=WtDangerSource(...) : tête wt auxiliaire du run RL3
+        (étape 3b), features rep_forward du checkpoint RL3. La porte,
+        l'appariement et le bras baseline sont inchangés.
 
     score = logit − λ·p sur {tuiles légales à <= τ du top-1} ; argmax du
     score (a* est toujours dans le set : le blend ne peut choisir QUE
@@ -101,8 +116,33 @@ class DangerBlendAgent(PPOAgent):
     """
 
     def __init__(self, danger_head_path, tau=2.0, lam=4.0,
-                 allow_raw_p=False, **kwargs):
+                 allow_raw_p=False, danger_source=None, **kwargs):
         super().__init__(**kwargs)
+        if danger_source is not None:          # [étape 3b] source wt RL3
+            if danger_head_path is not None:
+                raise SystemExit(
+                    "[blend] --danger-source wt et --danger-head sont "
+                    f"exclusifs (reçu {danger_head_path})")
+            ch_ok = (danger_source.policy.arch['channels']
+                     == self.arch['channels'])
+            nb_ok = (danger_source.policy.arch['n_blocks']
+                     == self.arch['n_blocks'])
+            if not (ch_ok and nb_ok):
+                raise SystemExit(
+                    f"[blend] checkpoint RL3 "
+                    f"{danger_source.policy.arch} != SL {self.arch} : "
+                    f"couple incohérent")
+            self.danger_head = None
+            self.danger_source = danger_source
+            self.tau = float(tau)
+            self.lam = float(lam)
+            self.blend_active = False
+            self.n_blend_decisions = 0
+            self.n_blend_swaps = 0
+            print(f"[blend] source wt : {danger_source.describe()}",
+                  flush=True)
+            return
+        self.danger_source = None
         ck = torch.load(danger_head_path, map_location=self.device,
                         weights_only=False)
         if not isinstance(ck, dict) or 'head' not in ck:
@@ -185,9 +225,12 @@ class DangerBlendAgent(PPOAgent):
         # quasi-égalités : tuiles légales à <= tau du top-1
         top1 = masked.max(dim=-1, keepdim=True).values
         near = (masked > top1 - self.tau) & (mask_t > 0)
-        # p_danger calibrée sur le tronc SL figé 279 canaux
-        feats = self.sl_discard.trunk(on.unsqueeze(-1))
-        p = torch.sigmoid(self.danger_head(feats))
+        if self.danger_source is not None:     # [étape 3b] tête wt du RL3
+            p = self.danger_source.p_tensor(on)
+        else:
+            # p_danger calibrée sur le tronc SL figé 279 canaux
+            feats = self.sl_discard.trunk(on.unsqueeze(-1))
+            p = torch.sigmoid(self.danger_head(feats))
         score = (masked - self.lam * p).masked_fill(~near, -1e9)
         actions = score.argmax(dim=-1)
         # interface inchangée (logp/value inutilisés en éval collect=False)
@@ -338,12 +381,35 @@ def main():
     p = argparse.ArgumentParser(
         description='[PLAN DANGER - ÉTAPE 3] sweep apparié du blend '
                     'logit − λ·p_danger sur les quasi-égalités (porte '
-                    'pré-enregistrée : dng% −20% ET Δmr <= +0.05)')
+                    'pré-enregistrée : dng% −20% ET Δmr <= +0.05 ; '
+                    'sources : tête danger supervisée ou tête wt RL3)')
     p.add_argument('--danger-head',
                    default='checkpoints/danger_head/danger_head.pt',
                    help='checkpoint danger_head CALIBRÉ (clé calib) : la '
                         'copie danger_head_cal.pt de '
-                        'audit_danger_head.py --fix-out')
+                        'audit_danger_head.py --fix-out (--danger-source '
+                        'head seulement)')
+    p.add_argument('--danger-source', choices=['head', 'wt'], default='head',
+                   help='source de p_danger : head = tête danger supervisée '
+                        '(étape 2, tronc SL figé) ; wt = tête wt AUXILIAIRE '
+                        'du run RL3 (--rl3-ckpt, étape 3b) — même porte, '
+                        'même appariement')
+    p.add_argument('--rl3-ckpt', default=None,
+                   help='[source wt] checkpoint rl2.train du run RL3 '
+                        '(latest.pt/best.pt, clé aux)')
+    p.add_argument('--train-blocks', type=int, default=3,
+                   help='[source wt] --train-blocks du run RL3 (features '
+                        'rep_forward au bon endroit du tronc)')
+    p.add_argument('--rep-blocks', type=int, default=3,
+                   help='[source wt] --rep-blocks du run RL3')
+    p.add_argument('--calib-shards', default='checkpoints/danger_data',
+                   help='[source wt] shards danger de dump_danger_data pour '
+                        'la calibration température (fold val, tuiles '
+                        'légales)')
+    p.add_argument('--calib-val-fold', type=int, default=0,
+                   help='[source wt] fold val de calibration (game %% 10)')
+    p.add_argument('--calib-batch', type=int, default=1024,
+                   help='[source wt] batch de calibration')
     p.add_argument('--allow-raw-p', action='store_true',
                    help='(déconseillé) autoriser une tête danger sans '
                         'clé calib : λ·p s\'applique alors au score BCE '
@@ -390,11 +456,31 @@ def main():
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    agent = DangerBlendAgent(
-        args.danger_head, tau=taus[0], lam=lams[0],
-        allow_raw_p=args.allow_raw_p,
-        sl_discard_path=args.sl_discard, sl_frozen_dir=args.sl_frozen,
-        device=device)
+    wt_calib = None
+    if args.danger_source == 'wt':
+        from mahjong_ai.rl.wt_danger import WtDangerSource
+        if not args.rl3_ckpt:
+            raise SystemExit("--danger-source wt exige --rl3-ckpt "
+                             "(checkpoint rl2.train avec clé 'aux')")
+        src = WtDangerSource(args.rl3_ckpt, args.sl_discard, device=device,
+                             train_blocks=args.train_blocks,
+                             rep_blocks=args.rep_blocks,
+                             allow_raw=args.allow_raw_p)
+        if src.calib is None and not args.allow_raw_p:
+            wt_calib = src.calibrate(args.calib_shards,
+                                     val_fold=args.calib_val_fold,
+                                     batch_size=args.calib_batch)
+        agent = DangerBlendAgent(
+            None, tau=taus[0], lam=lams[0],
+            allow_raw_p=args.allow_raw_p, danger_source=src,
+            sl_discard_path=args.sl_discard, sl_frozen_dir=args.sl_frozen,
+            device=device)
+    else:
+        agent = DangerBlendAgent(
+            args.danger_head, tau=taus[0], lam=lams[0],
+            allow_raw_p=args.allow_raw_p,
+            sl_discard_path=args.sl_discard, sl_frozen_dir=args.sl_frozen,
+            device=device)
 
     arms = [('baseline', None, None)]
     arms += [(f'tau={t:g},lam={l:g}', t, l)
@@ -413,6 +499,8 @@ def main():
     results_path = os.path.join(args.out, 'results.json')
     results = {'config': {k: v for k, v in vars(args).items()},
                'ref_mr': REF_MR, 'arms': {}, 'gate': None}
+    if wt_calib is not None:
+        results['wt_calib'] = wt_calib
 
     base_games = None
     t_sweep = time.time()

@@ -171,6 +171,7 @@ class Hub:
         self.version = -1
         self.weights = {}               # version -> bytes | None (None = init)
         self.n_learner_seats = 1
+        self.oracle_gamma = 1.0
 
         self.eval_q = deque()
         self.eval_pending = set()
@@ -325,6 +326,7 @@ class Hub:
         self._tid += 1
         t = {'id': self._tid, 'kind': 'train', 'version': self.version,
              'n_learner_seats': self.n_learner_seats,
+             'oracle_gamma': self.oracle_gamma,
              'seeds': [int(x) for x in self.rng.randint(1, 2 ** 31 - 1, k)]}
         self.train_inflight[t['id']] = k
         self.inflight_task[t['id']] = t
@@ -467,6 +469,21 @@ class RemoteCollector:
         self._synced = False
         self.opp_pool = []          # ignoré : le pool est dans la config worker
         self.opp_net = None
+        self.oracle_gamma = 1.0
+        self.eval_oracle_gamma = 0.0
+
+    def set_oracle_gamma(self, gamma):
+        gamma = float(gamma)
+        if not 0.0 <= gamma <= 1.0:
+            raise ValueError(f'gamma must be in [0, 1], got {gamma}')
+        self.oracle_gamma = gamma
+        self.hub.oracle_gamma = gamma
+
+    def set_eval_oracle_gamma(self, gamma):
+        gamma = float(gamma)
+        if not 0.0 <= gamma <= 1.0:
+            raise ValueError(f'gamma must be in [0, 1], got {gamma}')
+        self.eval_oracle_gamma = gamma
 
     def sync(self, policy):
         """À appeler après chaque update / rollback. Le 1er appel = poids
@@ -491,6 +508,7 @@ class RemoteCollector:
         hub = self.hub
         if mode == 'train':
             hub.n_learner_seats = n_learner_seats
+            hub.oracle_gamma = self.oracle_gamma
             return hub.get_train_games(n_games)
         assert seeds is not None and seats is not None, \
             "évaluation distribuée : seeds et seats requis"
@@ -503,6 +521,7 @@ class RemoteCollector:
                   'seeds': [int(s) for s in seeds[i:i + size]],
                   'seats': [int(np.atleast_1d(s)[0]) if np.ndim(s) == 0 else
                             [int(x) for x in s] for s in seats[i:i + size]],
+                  'oracle_gamma': self.eval_oracle_gamma,
                   'keep_rounds': bool(keep_rounds)}
                  for i in range(0, n, size)]
         results = hub.run_tasks(tasks)
@@ -529,9 +548,16 @@ def launch_hub(args, files, cfg, reward_mode, base_seed=0):
           f"$env:RL2_AUTHKEY=\"{hub.authkey_str}\" ; Linux : export ...)\n"
           f"      python -m mahjong_ai.rl2.worker --host {ip} "
           f"--port {port} --procs 1 --n-envs 48\n", flush=True)
-    procs = spawn_local_workers(args.local_workers, '127.0.0.1', int(port),
-                                hub.authkey_str, args.worker_n_envs)
-    hub.wait_workers(max(1, args.min_workers), args.worker_wait)
+    procs = []
+    try:
+        procs = spawn_local_workers(args.local_workers, '127.0.0.1',
+                                    int(port), hub.authkey_str,
+                                    args.worker_n_envs)
+        hub.wait_workers(max(1, args.min_workers), args.worker_wait)
+    except BaseException:
+        hub.close()
+        stop_local_workers(procs)
+        raise
     return hub, RemoteCollector(hub, reward_mode), procs
 
 

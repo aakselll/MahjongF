@@ -20,17 +20,33 @@ def _ranks(eps):
                     dtype=np.float64)
 
 
-def paired_eval(collector, n_games, seed_base, cache=None):
+def paired_eval(collector, n_games, seed_base, cache=None, oracle_gamma=0.0):
     """Candidat (policy) vs SL (ref) sur les mêmes graines/sièges.
 
     cache : dict facultatif {(seed, seat): rang SL} pour ne pas rejouer la
     référence si on réutilise des graines.
+    oracle_gamma : oracle donné au candidat; la référence SL reste sans oracle.
     """
+    oracle_gamma = float(oracle_gamma)
+    if not 0.0 <= oracle_gamma <= 1.0:
+        raise ValueError(
+            f'oracle_gamma must be in [0, 1], got {oracle_gamma}')
+    set_eval_gamma = getattr(collector, 'set_eval_oracle_gamma', None)
+    if set_eval_gamma is None and oracle_gamma != 0.0:
+        raise ValueError(
+            'collector does not support oracle-enabled evaluation')
+
     n = (n_games // 4) * 4 or 4
     seeds = [seed_base + i // 4 for i in range(n)]       # 4 sièges / graine
     seats = [i % 4 for i in range(n)]
-    cand = collector.play(n, mode='eval', learner_net='policy',
-                          seeds=seeds, seats=seats)
+    if set_eval_gamma is not None:
+        set_eval_gamma(oracle_gamma)
+    try:
+        cand = collector.play(n, mode='eval', learner_net='policy',
+                              seeds=seeds, seats=seats)
+    finally:
+        if set_eval_gamma is not None:
+            set_eval_gamma(0.0)
     keys = list(zip(seeds, seats))
     if cache is not None and all(k in cache for k in keys):
         base_rank = np.array([cache[k] for k in keys])

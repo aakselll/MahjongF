@@ -64,12 +64,12 @@ INITIAL_WALL_SIZE = 70
 COPIES_PER_TILE = 4
 
 # CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/tonpusen_red_run1_ex")
-CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export_new_sl")
+CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export_rl_oracle")
 USE_SL = os.environ.get("SL_ENABLE", "1") == "1"
 USE_LOOKAHEAD = os.environ.get("SL_USE_LOOKAHEAD", "1") == "1"
 
 # [pMCPA] Config via variables d'environnement
-PMCPA_ENABLE = os.environ.get("PMCPA_ENABLE", "1") == "1"
+PMCPA_ENABLE = os.environ.get("PMCPA_ENABLE", "1") == "0"
 PMCPA_K = int(os.environ.get("PMCPA_K", "100"))
 PMCPA_LR = float(os.environ.get("PMCPA_LR", "1e-4"))
 PMCPA_GRAD_STEPS = int(os.environ.get("PMCPA_GRAD_STEPS", "3"))
@@ -129,12 +129,37 @@ def tile_to_34(t):
 # [ROUGES] Mahjong Soul envoie les 5 rouges sous la forme "0m" / "0p" / "0s"
 _RED_STRS = {"0m": 0, "0p": 1, "0s": 2, "5mr": 0, "5pr": 1, "5sr": 2}
 
+# [ROUGES][COMPTAGE] ids 136 des rouges = 4*t (16 / 52 / 88) — convention
+# identique a lib mahjong (is_aka_dora) et a l'env d'entrainement
+# (envs/multi_agent.py). Un id 136 situe sur 4*t pour un 5 est un aka ;
+# les ids 4*t+1..4*t+3 sont des copies normales.
+_AKA_ID = {4: 16, 13: 52, 22: 88}
+
 
 def tile_red_index(t):
     """0/1/2 si `t` est un 5 rouge (5m/5p/5s), sinon -1."""
     if t is None or isinstance(t, int):
         return -1
     return _RED_STRS.get(str(t).strip().lower(), -1)
+
+
+def _win_tile_is_red(state, win_tile):
+    """[ROUGES][COMPTAGE] La tuile gagnante est-elle elle-meme un 5 rouge ?
+
+    Cas ron : la defausse pendeante est le rouge (last_discard_red).
+    Cas tsumo : le rouge pioche est deja marque dans red_hand ; s'il est
+    dans mes tuiles, il l'est forcement dans les 14 (pioche incluse).
+    """
+    if win_tile is None or win_tile not in _RED_TYPES:
+        return False
+    k = _RED_TYPES.index(win_tile)
+    try:
+        if bool(state.red_hand[k]):
+            return True
+    except Exception:
+        pass
+    return (getattr(state, "last_discard_red", -1) == k
+            and state.last_pending_tile == win_tile)
 
 
 def _raw_tile_of(data):
@@ -951,11 +976,15 @@ class GameState:
         # [ROUGES] ankan : 4 copies d'un 5 => le rouge y est ; kakan : la
         # tuile ajoutee est rouge si le message le dit (sinon, pour moi, si
         # ma derniere copie en main etait le rouge).
+        # [FIX COMPTAGE] reset de last_discard_red sinon une valeur stale
+        # (defausse/kakan rouge precedente) ferait compter un aka fantome
+        # sur un chankan de 5 NORMAL via _win_tile_is_red.
         k_five = {t: i for i, t in enumerate(_RED_TYPES)}.get(idx, -1)
         if 0 <= seat < 4 and k_five >= 0:
             k_raw = tile_red_index(_raw_tile_of(data))
             if is_ankan:
                 self._red_into_meld(seat, k_five)
+                self.last_discard_red = -1     # un ankan n'est pas defaussable
             elif is_shouminkan:
                 if k_raw == k_five:
                     self._red_into_meld(seat, k_five)
@@ -963,7 +992,9 @@ class GameState:
                         and self.hand.count(idx) <= 1):
                     self._red_into_meld(seat, k_five)
                 if k_raw == k_five or self.red_meld[seat][k_five]:
-                    self.last_discard_red = k_five
+                    self.last_discard_red = k_five   # chankan possible
+                else:
+                    self.last_discard_red = -1
 
         if seat == self.my_seat:
             if is_ankan:
@@ -1442,20 +1473,56 @@ def _build_hand_136(state, win_tile, hand=None):
 
     Renvoie (tiles136, melds136, win136) ou (None, None, None) si un
     meld a un type inconnu. hand : main cachee SANS win_tile (ajoute ici).
+
+    [ROUGES][FIX COMPTAGE] L'id aka (4*t = 16/52/88) n'est attribue a une
+    copie de 5 que si le rouge est REELLEMENT dans mes tuiles (meld via
+    red_meld, main cachee ou tuile gagnante via red_hand / tuile pendante
+    rouge). Avant : la 1ere copie de chaque 5 recuperait systematiquement
+    l'id aka -> aka fantome des qu'un 5 (normal) etait en main. A l'inverse
+    le comptage ignorait les vrais rouges (has_aka_dora desactive par
+    defaut dans mahjong 2.0.0) : cf. test_counting_fix.py.
     """
     from mahjong.meld import Meld
 
-    used = {}
+    hand_tiles = list(state.hand) if hand is None else list(hand)
 
-    def mk(t):
+    aka_meld, aka_hand = set(), set()
+    try:
+        seat = state.my_seat
+        rm = getattr(state, "red_meld", None)
+        rh = getattr(state, "red_hand", None)
+        for k, t in enumerate(_RED_TYPES):
+            if rm is not None and seat is not None and bool(rm[seat][k]):
+                aka_meld.add(t)      # le rouge est pose dans un de mes melds
+            elif rh is not None and k < len(rh) and bool(rh[k]):
+                aka_hand.add(t)      # le rouge est dans mes 14 tuiles
+        if win_tile in aka_hand or _win_tile_is_red(state, win_tile):
+            aka_hand.add(win_tile)   # ron/tsumo directement sur le rouge
+    except Exception:
+        pass
+
+    used = {}
+    used_aka = {}
+
+    def mk(t, allow_aka=False):
+        """Prochain id 136 libre pour le type t. Si allow_aka et l'id aka
+        (4*t) n'est pas deja pris, la premiere copie le recupere ; sinon
+        on SAUTE l'id aka pour ne pas compter un aka fantome."""
         c = used.get(t, 0)
         used[t] = c + 1
-        return t * 4 + c
+        ident = t * 4 + c
+        if ident == _AKA_ID.get(t):
+            if allow_aka and not used_aka.get(t, False):
+                used_aka[t] = True
+            else:
+                ident = t * 4 + used[t]
+                used[t] += 1
+        return ident
 
     tiles136 = []
     melds136 = []
     for m in state.melds:
-        ts = [mk(t) for t in m["tiles"]]
+        ts = [mk(t, allow_aka=(t in aka_meld)) for t in m["tiles"]]
         tiles136 += ts
         mt = m["type"]
         if mt == "chi":
@@ -1468,11 +1535,30 @@ def _build_hand_136(state, win_tile, hand=None):
             melds136.append(Meld(meld_type=Meld.KAN, tiles=ts, opened=False))
         else:
             return None, None, None
-    hand_tiles = list(state.hand) if hand is None else list(hand)
-    tiles136 += [mk(t) for t in hand_tiles]
-    win136 = mk(win_tile)
+    tiles136 += [mk(t, allow_aka=(t in aka_hand)) for t in hand_tiles]
+    if win_tile is not None:
+        # le rouge dans les 14 tuiles peut etre la tuile gagnante elle-meme
+        # (tsumo du rouge pioche / ron sur le rouge defausse) : si l'id aka
+        # n'a pas deja ete attribue a une copie de la main, la gagnante
+        # l'obtient.
+        win136 = mk(win_tile, allow_aka=(win_tile in aka_hand
+                                         or win_tile in aka_meld))
+    else:
+        win136 = None
     tiles136.append(win136)
     return tiles136, melds136, win136
+
+
+def _dora_indicators_136(state):
+    """[COMPTAGE] Indicateurs de dora en ids 136 pour HandCalculator.
+
+    state.dora_indicators est une liste 34-idx ; la conversion t*4 suffit
+    (le successeur dora ne depend que du type ; un id aka 16/52/88 donne
+    le meme successeur qu'un id normal — verifie en mahjong 2.0.0).
+    """
+    return [int(t) * 4
+            for t in (getattr(state, "dora_indicators", None) or [])
+            if t is not None and 0 <= t < 34]
 
 
 def has_yaku(state, win_tile, hand=None, is_tsumo=False):
@@ -1482,6 +1568,12 @@ def has_yaku(state, win_tile, hand=None, is_tsumo=False):
     lui-meme) ; par defaut state.hand. is_tsumo=True pour un gain sur
     pioche : le menzen tsumo compte alors comme yaku si la main est
     fermee (ankan/daiminkan geres via les melds).
+
+    [FIX COMPTAGE] has_aka_dora=True explicite : dans mahjong==2.0.0
+    (req.txt) ce flag vaut False PAR DEFAUT, les red fives de la main ne
+    comptaient donc jamais (1 han par rouge manquant). Les indicateurs de
+    dora sont passes aussi (le nombre de dora n'influe pas sur la presence
+    d'un yaku, mais on garde le meme moteur que get_win_value).
     """
     try:
         from mahjong.hand_calculating.hand import HandCalculator
@@ -1502,10 +1594,13 @@ def has_yaku(state, win_tile, hand=None, is_tsumo=False):
             player_wind=seat_wind,
             round_wind=round_wind,
             options=OptionalRules(has_open_tanyao=True,
-                                    has_double_yakuman=True),
+                                  has_double_yakuman=True,
+                                  has_aka_dora=True),
         )
         res = HandCalculator().estimate_hand_value(
-            tiles136, win136, melds=melds, config=config)
+            tiles136, win136, melds=melds,
+            dora_indicators=_dora_indicators_136(state) or None,
+            config=config)
         if res.error is not None:
             return False
         return bool(res.han and res.han > 0) or bool(res.yaku)
@@ -1521,6 +1616,13 @@ def get_win_value(state, win_tile, is_tsumo, hand=None):
     HandCalculator au lieu de les jeter. Sert au N2 de agari_decision
     (journalisation + dominance) et a l'affichage. None si la lib est
     absente ou la main invalide.
+
+    [FIX COMPTAGE] has_aka_dora=True explicite (defaut False dans
+    mahjong 2.0.0 -> les red fives de la main ne comptaient pas) et
+    indicateurs de dora passes (les dora/kan-dora ne comptaient pas non
+    plus) : la valeur journalisee / affichee et la regle N3
+    (rule_based_agari, sorties de dernier en all-last) utilisent enfin le
+    total reel. Le champ `doras` = han total moins le han des yakus.
     """
     try:
         from mahjong.hand_calculating.hand import HandCalculator
@@ -1543,20 +1645,41 @@ def get_win_value(state, win_tile, is_tsumo, hand=None):
             player_wind=seat_wind,
             round_wind=round_wind,
             options=OptionalRules(has_open_tanyao=True,
-                                    has_double_yakuman=True),
+                                  has_double_yakuman=True,
+                                  has_aka_dora=True),
         )
         res = HandCalculator().estimate_hand_value(
-            tiles136, win136, melds=melds, config=config)
+            tiles136, win136, melds=melds,
+            dora_indicators=_dora_indicators_136(state) or None,
+            config=config)
         if res.error is not None:
             return None
         cost = res.cost if isinstance(res.cost, dict) else \
             {"main": getattr(res.cost, "main", 0),
              "additional": getattr(res.cost, "additional", 0),
              "total": getattr(res.cost, "total", 0)}
+        han = int(res.han) if res.han else 0
+        # [FIX COMPTAGE] mahjong 2.0.0 liste Dora / Aka Dora / Ura Dora
+        # comme entrees de res.yaku (han_open / han_closed) : le han des
+        # dora = han total moins le han des vrais yakus.
+        is_open = any(getattr(m, "opened", False) for m in (melds or []))
+
+        def _item_han(item):
+            ho = int(getattr(item, "han_open", 0) or 0)
+            if is_open and ho:
+                return ho
+            return int(getattr(item, "han_closed", 0) or 0)
+
+        yaku_items = list(res.yaku or [])
+        real_yaku_han = sum(_item_han(y) for y in yaku_items if getattr(
+            y, "name", "") not in ("Dora", "Ura Dora", "Aka Dora"))
         return {
-            "han": int(res.han) if res.han else 0,
+            "han": han,
             "fu": int(res.fu) if res.fu else 0,
-            "yaku": [getattr(y, "name", "?") for y in (res.yaku or [])],
+            "yaku": [getattr(y, "name", "?") for y in yaku_items],
+            # dora + aka dora (red fives) ; ura dora jamais connu en cours
+            # de manche (revele seulement a la declaration) -> 0 ici
+            "doras": max(0, han - real_yaku_han),
             # ron : main = montant paye par le discarder ;
             # tsumo : main = paiement du dealer, additional = paiement enfant
             "main": int(cost.get("main", 0) or 0),
@@ -1734,11 +1857,16 @@ def get_tsumo_mask(state, phase):
 # ═══════════════════════════════════════════════════════════════════════
 
 def _fmt_win_value(value):
-    """[AGARI] Ligne de synthese han/fu/points pour l'affichage."""
+    """[AGARI] Ligne de synthese han/fu/points pour l'affichage.
+
+    [FIX COMPTAGE] affiche aussi le nombre de dora (aka dora des red
+    fives comprises) quand il n'est pas nul."""
     if not value:
         return ""
     try:
         s = f"{value['han']}han{value['fu']}fu {value['total']} pts"
+        if value.get("doras"):
+            s += f" [{value['doras']} dora]"
         if value.get("is_tsumo") and value.get("main"):
             s += f" ({value['main']}+{value['additional']}x2)"
         return s
