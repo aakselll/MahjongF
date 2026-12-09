@@ -64,7 +64,7 @@ INITIAL_WALL_SIZE = 70
 COPIES_PER_TILE = 4
 
 # CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/tonpusen_red_run1_ex")
-CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export_rl_oracle")
+CHECKPOINT_DIR = os.environ.get("SL_CHECKPOINT_DIR", "export/export_rl_oracle_init")
 USE_SL = os.environ.get("SL_ENABLE", "1") == "1"
 USE_LOOKAHEAD = os.environ.get("SL_USE_LOOKAHEAD", "1") == "1"
 
@@ -1407,16 +1407,53 @@ def get_chow_mask(state, phase, pending_tile, ops):
     return mask
 
 
-def get_kong_mask(state, phase, pending_tile, ops):
-    if state.own_riichi:
-        return np.array([1.0, 0.0], dtype=np.float32)
+def _offered_ankan_tiles(ops):
+    if not isinstance(ops, dict):
+        return []
+    operation_list = ops.get("operationList") or ops.get("operation_list") or []
+    tiles = []
+    for offer in operation_list:
+        if not isinstance(offer, dict):
+            continue
+        try:
+            is_ankan_offer = int(offer.get("type", -1)) == 4
+        except (TypeError, ValueError):
+            continue
+        if not is_ankan_offer:
+            continue
+        for combination in offer.get("combination") or []:
+            if not isinstance(combination, str) or "|" in combination:
+                continue
+            tile = tile_to_34(combination)
+            if 0 <= tile < N_TILES and tile not in tiles:
+                tiles.append(tile)
+    return tiles
 
+
+def _riichi_ankan_tiles(state, ops):
+    if state.my_seat is None:
+        return []
+    drawn = state._last_draw_per_seat[state.my_seat]
+    if drawn is None or not 0 <= drawn < N_TILES:
+        return []
+    return [
+        tile for tile in _offered_ankan_tiles(ops)
+        if tile == drawn and state.hand_counts[tile] == 4
+    ]
+
+
+def get_kong_mask(state, phase, pending_tile, ops):
     # [FIX KAN-TIMING] Pas de kan tant qu'on n'a pas pioche depuis notre
     # dernier appel (chii/pon/kan). Regle Majsoul/Tenhou : un kan exige
     # une pioche depuis le dernier meld. La tuile rinshan apres un kan
     # remet le drapeau a True -> double kan reste possible.
     if not getattr(state, "_has_drawn_since_call", True):
         return np.array([1.0, 0.0], dtype=np.float32)
+
+    if state.own_riichi:
+        can_ankan = phase == "DISCARD" and bool(
+            _riichi_ankan_tiles(state, ops))
+        return np.array([1.0, float(can_ankan)], dtype=np.float32)
 
     if phase == "DISCARD":
         for t in range(N_TILES):
@@ -2000,6 +2037,15 @@ def _normalized(probs, mask):
     return m / m.sum()
 
 
+def _uses_red_copy(state, tile34):
+    if tile34 not in _RED_TYPES:
+        return False
+    k = _RED_TYPES.index(tile34)
+    normal_copies = int(state.hand_counts[tile34]) - (
+        1 if state.red_hand[k] else 0)
+    return normal_copies <= 0
+
+
 def _best_riichi_discard(state, head_probs):
     try:
         from mahjong.shanten import Shanten
@@ -2023,7 +2069,7 @@ def _best_riichi_discard(state, head_probs):
                     valid_options.append(t)
 
         if not valid_options:
-            return ""
+            return None
 
         riichi_discard_mask = np.zeros(N_TILES, dtype=np.float32)
         for t in valid_options:
@@ -2032,11 +2078,11 @@ def _best_riichi_discard(state, head_probs):
         probs = head_probs["discard"].copy()
         masked = probs * riichi_discard_mask
         if masked.sum() <= 0:
-            return tile_str(valid_options[0])
+            return int(valid_options[0])
         best = int(np.argmax(masked))
-        return tile_str(best)
+        return best
     except Exception:
-        return ""
+        return None
 
 
 def compute_final_action(state, head_probs, phase):
@@ -2096,38 +2142,38 @@ def compute_final_action(state, head_probs, phase):
         kan_mask = get_kong_mask(state, phase, pending, state.last_ops)
         m = _normalized(head_probs["kong"], kan_mask)
         if m is not None and m[1] > 0.5:
-            for t in range(N_TILES):
-                if state.hand_counts[t] >= 4:
+            if state.own_riichi:
+                ankan_tiles = _riichi_ankan_tiles(state, state.last_ops)
+                if ankan_tiles:
                     return {"kind": "KAN", "kan_kind": "an",
-                            "tile34": t}, float(m[1])
-            for meld in state.melds:
-                if isinstance(meld, dict) and meld.get("type") == "pon":
-                    t = meld["tiles"][0]
-                    if state.hand_counts[t] >= 1:
-                        return {"kind": "KAN", "kan_kind": "kakan",
+                            "tile34": ankan_tiles[0]}, float(m[1])
+            else:
+                for t in range(N_TILES):
+                    if state.hand_counts[t] >= 4:
+                        return {"kind": "KAN", "kan_kind": "an",
                                 "tile34": t}, float(m[1])
-            # defaut defensif : la premiere combinaison offerte tranchera
-            return {"kind": "KAN", "kan_kind": "an",
-                    "tile34": None}, float(m[1])
+                for meld in state.melds:
+                    if isinstance(meld, dict) and meld.get("type") == "pon":
+                        t = meld["tiles"][0]
+                        if state.hand_counts[t] >= 1:
+                            return {"kind": "KAN", "kan_kind": "kakan",
+                                    "tile34": t}, float(m[1])
+                # defaut defensif : la premiere combinaison offerte tranchera
+                return {"kind": "KAN", "kan_kind": "an",
+                        "tile34": None}, float(m[1])
 
         riichi_mask = get_riichi_mask(state, phase)
         m = _normalized(head_probs["riichi"], riichi_mask)
         if m is not None and m[1] > 0.5:
-            riichi_discard_str = _best_riichi_discard(state, head_probs)
-            tile34 = tile_to_34(riichi_discard_str) if riichi_discard_str \
-                else None
-            return {"kind": "RIICHI", "tile34": tile34}, float(m[1])
+            tile34 = _best_riichi_discard(state, head_probs)
+            return {"kind": "RIICHI", "tile34": tile34,
+                    "use_red": _uses_red_copy(state, tile34)}, float(m[1])
 
         discard_mask = get_discard_mask(state)
         discard_probs = _normalized(head_probs["discard"], discard_mask)
         if discard_probs is not None:
             best_idx = int(np.argmax(discard_probs))
-            use_red = False
-            if best_idx in _RED_TYPES:
-                k = _RED_TYPES.index(best_idx)
-                normal_copies = int(state.hand_counts[best_idx]) - (
-                    1 if state.red_hand[k] else 0)
-                use_red = normal_copies <= 0
+            use_red = _uses_red_copy(state, best_idx)
             moqie = (state._last_draw_per_seat[state.my_seat] == best_idx) \
                 if state.my_seat is not None else False
             return {"kind": "DISCARD", "tile34": best_idx,

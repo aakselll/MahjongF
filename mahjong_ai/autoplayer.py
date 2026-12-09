@@ -305,7 +305,20 @@ def build_request(state, action, chow_constants=(1, 2, 3),
                 return None
         else:
             idx = int(action.get("index", 0))
-            if combs and idx >= len(combs):
+            if kind == "KAN" and action.get("tile34") is not None and combs:
+                requested_tile = int(action["tile34"])
+                matching_indices = [
+                    i for i, comb in enumerate(combs)
+                    if any(tile_to_34_ms(part) == requested_tile
+                           for part in parse_combination(comb))
+                ]
+                if not matching_indices:
+                    _say(f"[AUTO] {label} refuse : tuile "
+                         f"{tile_str_ms(requested_tile)} absente des offres "
+                         f"{combs}")
+                    return None
+                idx = matching_indices[0]
+            elif combs and idx >= len(combs):
                 idx = 0
         return METHOD_INPUT_CPG, {"type": op_type, "index": idx,
                                   "timeuse": timeuse}

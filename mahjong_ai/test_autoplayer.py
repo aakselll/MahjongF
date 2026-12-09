@@ -323,6 +323,66 @@ def run():
     action, _ = mod.compute_final_action(s, probs, "CALL")
     check("E12", "ron legal -> action RON", action["kind"] == "RON")
 
+    # E7 : riichi discard conserve l'index numerique des honneurs jusqu'a
+    # la construction de la requete Mahjong Soul.
+    probs["riichi"][:] = [0.09, 0.91]
+    probs["discard"][:] = 0.01
+    probs["discard"][28] = 0.9
+    g = Game(mod)
+    g.new_round(['1m', '2m', '3m', '4m', '5m', '6m',
+                 '1p', '2p', '3p', '1s', '2s', '3s', '2z'])
+    g.me_draw('2z')
+    action, _ = mod.compute_final_action(g.s, probs, "DISCARD")
+    check("E13", "riichi choisit l'honneur Sud comme index 28",
+          action["kind"] == "RIICHI" and action["tile34"] == 28)
+    request = ap.build_request(g.s, action)
+    kwargs = request[1] if request else {}
+    check("E14", "riichi honneur converti en tuile client 2z",
+          kwargs.get("tile") == "2z")
+
+    # E8 : un 5 rouge unique doit etre indique comme tel dans la requete.
+    probs["discard"][:] = 0.01
+    probs["discard"][4] = 0.9
+    g = Game(mod)
+    g.new_round(['1m', '2m', '3m', '1p', '2p', '3p',
+                 '1s', '2s', '3s', '7m', '8m', '9m', '0m'])
+    g.me_draw('2z')
+    action, _ = mod.compute_final_action(g.s, probs, "DISCARD")
+    request = ap.build_request(g.s, action)
+    kwargs = request[1] if request else {}
+    check("E15", "riichi envoie 0m si seul le 5 rouge est en main",
+          action["kind"] == "RIICHI" and action["tile34"] == 4
+          and action["use_red"] is True and kwargs.get("tile") == "0m")
+
+    # E9 : un ankan explicitement offert apres riichi reste selectable.
+    probs["kong"][:] = [0.1, 0.9]
+    g = Game(mod)
+    g.new_round(['1m', '1m', '1m', '2m', '3m', '4m', '2p', '3p',
+                 '4p', '2s', '3s', '7z', '7z'])
+    g.me_draw('1m')
+    s = g.s
+    s.own_riichi = True
+    s.last_ops = {"operation_list": [
+        {"type": 4, "combination": ["2m", "1m"]}]}
+    action, _ = mod.compute_final_action(s, probs, "DISCARD")
+    check("E16", "ankan offert apres riichi -> action KAN",
+          action["kind"] == "KAN" and action["kan_kind"] == "an"
+          and action["tile34"] == 0)
+    _, kwargs = ap.build_request(s, action)
+    check("E17", "ankan riichi utilise l'offre an_gang",
+          kwargs["type"] == ap.OP_ANGANG and kwargs["index"] == 1)
+    bad_action = dict(action, tile34=2)
+    check("E18", "ankan refuse une combinaison d'une autre tuile",
+          ap.build_request(s, bad_action) is None)
+
+    s.last_ops = {}
+    check("E19", "ankan riichi refuse sans offre serveur",
+          mod.get_kong_mask(s, "DISCARD", None, s.last_ops)[1] == 0.0)
+    s.last_ops = {"operation_list": [
+        {"type": 4, "combination": ["2m"]}]}
+    check("E20", "ankan riichi refuse si l'offre n'est pas la pioche",
+          mod.get_kong_mask(s, "DISCARD", None, s.last_ops)[1] == 0.0)
+
     # ---------------------------------------------------------- F. helpers
     print("\n=== F. helpers trames client du sniffer ===")
     name = mod._client_req_name(
