@@ -35,6 +35,28 @@ def _make_sl(directory):
     return path, model.eval()
 
 
+def test_param_groups_split_oracle_lr():
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, _ = _make_sl(directory)
+        policy = OracleRLPolicy(
+            sl_path, device='cpu', train_blocks=1, temperature=1.0)
+
+        groups = policy.param_groups(3e-6, 3e-4)
+        assert len(groups) == 2
+        assert groups[0]['lr'] == 3e-4 and groups[1]['lr'] == 3e-6
+        all_params = [p for g in groups for p in g['params']]
+        weight = policy.net.trunk.input_conv.weight
+        assert weight in groups[0]['params']
+        assert all(p is not weight for p in groups[1]['params'])
+        assert (sum(p.numel() for p in all_params)
+                == sum(p.numel() for p in policy.trainable_parameters()))
+
+        single = policy.param_groups(5e-6)
+        assert len(single) == 1 and single[0]['lr'] == 5e-6
+        assert (sum(p.numel() for p in single[0]['params'])
+                == sum(p.numel() for p in policy.trainable_parameters()))
+
+
 def test_zero_oracle_matches_sl_and_only_oracle_weights_move():
     with tempfile.TemporaryDirectory() as directory:
         sl_path, sl = _make_sl(directory)
@@ -261,6 +283,7 @@ def test_worker_runtime_applies_oracle_gamma_per_task():
 if __name__ == '__main__':
     torch.set_num_threads(1)
     tests = [
+        test_param_groups_split_oracle_lr,
         test_zero_oracle_matches_sl_and_only_oracle_weights_move,
         test_collector_masks_oracle_for_collection_and_eval,
         test_paired_eval_uses_oracle_only_for_candidate,

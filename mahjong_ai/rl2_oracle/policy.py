@@ -133,6 +133,28 @@ class OracleRLPolicy:
     def trainable_parameters(self):
         return [p for p in self.net.parameters() if p.requires_grad]
 
+    def param_groups(self, lr, lr_oracle=None):
+        """Groupes Adam : colonnes oracle (lr_oracle) vs reste entraînable.
+
+        Les 4 colonnes oracle sont des parametres NEUFS qui doivent croitre
+        de ~0 vers des poids utiles : un lr 50-300x superieur au reste est
+        necessaire pour sortir de l'init en quelques centaines d'updates
+        (a lr uniforme 3e-6, le deplacement Adam max est ~0.03/parametre :
+        les colonnes restent a leur init, cf. probe_oracle [1]).
+
+        lr_oracle=None : un seul groupe a `lr` (comportement historique).
+        """
+        weight = self.net.trunk.input_conv.weight
+        trainable = self.trainable_parameters()
+        rest = [p for p in trainable if p is not weight]
+        if lr_oracle is None:
+            return [{'params': rest + [weight], 'lr': float(lr)}]
+        groups = [{'params': rest, 'lr': float(lr)}]
+        if weight.requires_grad:
+            groups.insert(
+                0, {'params': [weight], 'lr': float(lr_oracle)})
+        return groups
+
     def eval(self):
         self.net.eval()
         self.ref.eval()

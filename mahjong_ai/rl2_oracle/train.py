@@ -52,6 +52,13 @@ def build_parser():
     parser.add_argument('--train-blocks', type=int, default=3,
                         help='blocs résiduels PPO entraînables; -1 = tous')
     parser.add_argument('--lr', type=float, default=3e-6)
+    parser.add_argument('--lr-oracle', type=float, default=None,
+                        help='lr dédié aux 4 colonnes oracle (groupes Adam '
+                             'séparés). Les colonnes sont des paramètres '
+                             'neufs : à lr uniforme 3e-6 elles restent à '
+                             'leur init (déplacement Adam max ~0.03 en '
+                             '600 updates). Recommandé : 3e-4 (100x). '
+                             'Défaut : None = même lr partout.')
     parser.add_argument('--epochs', type=int, default=2)
     parser.add_argument('--minibatch', type=int, default=1024)
     parser.add_argument('--clip-eps', type=float, default=0.1)
@@ -201,6 +208,7 @@ def _train(args, ctx):
     start_step = 0
     beta = args.beta_ref
     lr = args.lr
+    lr_oracle = args.lr_oracle
     best_sd = policy.state_dict()
     best_delta = 0.0
     if args.resume:
@@ -208,6 +216,9 @@ def _train(args, ctx):
         start_step = int(resume_ckpt.get('step', 0))
         beta = float(resume_ckpt.get('beta_ref_current', beta))
         lr = float(resume_ckpt.get('lr_current', lr))
+        saved_lr_oracle = resume_ckpt.get('lr_oracle_current')
+        if saved_lr_oracle is not None:
+            lr_oracle = float(saved_lr_oracle)
         best_delta = float(resume_ckpt.get(
             'best_delta', resume_ckpt.get('delta_rank', 0.0)))
         best_path = os.path.join(args.output_dir, 'best.pt')
@@ -220,7 +231,8 @@ def _train(args, ctx):
                 f'checkpoint step={start_step} atteint/dépasse '
                 f'--total-updates={args.total_updates}')
 
-    optimizer = torch.optim.Adam(policy.trainable_parameters(), lr=lr)
+    optimizer = torch.optim.Adam(
+        policy.param_groups(lr, lr_oracle), lr=lr)
     strikes = 0
     cache = {}
     oracle_eval_cache = {}
@@ -228,13 +240,16 @@ def _train(args, ctx):
     def save_checkpoint(path, step, **extra):
         policy.save(
             path, step=step, beta_ref_current=beta, lr_current=lr,
-            best_delta=best_delta, **extra)
+            lr_oracle_current=lr_oracle, best_delta=best_delta, **extra)
 
+    lr_oracle_disp = ('identique' if lr_oracle is None
+                      else f'{lr_oracle:g}')
     print(f'[rl2-oracle] device={device} '
           f'trainable={policy.n_trainable():,} '
           f'(PPO blocks {policy.first_trainable}..'
           f'{policy.arch["n_blocks"] - 1} + head; oracle input slice) '
-          f'lr={lr:g} T={args.temperature} reward={collector.reward_mode} '
+          f'lr={lr:g} lr_oracle={lr_oracle_disp} '
+          f'T={args.temperature} reward={collector.reward_mode} '
           f'updates={start_step}/{args.total_updates}', flush=True)
 
     if start_step == 0:
@@ -284,6 +299,11 @@ def _train(args, ctx):
         stage_started = time.perf_counter()
         deploy_metrics = measure(
             policy, _deployment_batch(batch), device, max_n=4096)
+        # [indicateur oracle] KL(pi||SL) mesurée SUR LES ÉTATS D'ENTRAÎNEMENT
+        # (plans oracle présents) : c'est elle qui doit croître pendant la
+        # phase gamma>0 quand la voie oracle se réveille. klSL0 (deploy,
+        # oracle masqué) ne voit que les blocs+tête, jamais les colonnes.
+        oracle_metrics = measure(policy, batch, device, max_n=2048)
         if deploy_metrics['kl_ref'] > 1.5 * args.kl_target:
             beta = min(beta * args.beta_factor, 100.0)
         elif deploy_metrics['kl_ref'] < args.kl_target / 1.5:
@@ -299,6 +319,7 @@ def _train(args, ctx):
             f'G.sd={info["g_std"]:.2f} ev={info["ev"]:+.3f} '
             f'klold={metrics["kl_old"]:.4f} '
             f'klSL0={deploy_metrics["kl_ref"]:.4f} '
+            f'klSL1={oracle_metrics["kl_ref"]:.4f} '
             f'agree0={deploy_metrics["sl_agree"]:.3f} '
             f'H0={deploy_metrics["entropy"]:.3f} '
             f'clip={metrics["clip"]:.2f} gn={metrics["gnorm"]:.2f} '
@@ -364,8 +385,10 @@ def _train(args, ctx):
                 if hub is not None:
                     collector.sync(policy)
                 lr *= 0.5
+                if lr_oracle is not None:
+                    lr_oracle = max(lr_oracle * 0.5, 1e-5)
                 optimizer = torch.optim.Adam(
-                    policy.trainable_parameters(), lr=lr)
+                    policy.param_groups(lr, lr_oracle), lr=lr)
                 if strikes >= args.max_strikes:
                     save_checkpoint(
                         os.path.join(args.output_dir, 'latest.pt'), update)

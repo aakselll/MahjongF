@@ -38,12 +38,20 @@ python -m mahjong_ai.rl2_oracle.train `
   --grp-checkpoint checkpoints\grp_tonpusen.pt `
   --output-dir checkpoints\rl2_oracle_run1 `
   --reward-mode grp --train-blocks 3 `
+  --lr 3e-6 --lr-oracle 3e-4 --beta-ref 0.02 --beta-min 0.001 `
   --oracle-frac 0.30 --transition-frac 0.40 `
   --total-updates 2000 --eval-every 20 --eval-games 400 `
   --serve 0.0.0.0:16383 --local-workers 2 --worker-n-envs 16 `
   --min-workers 2 --max-staleness 0 `
   --final-export checkpoints\rl2_oracle_run1\export\discard.pt
 ```
+
+`--lr-oracle` donne aux 4 colonnes oracle un lr dédié (groupes Adam
+séparés) : à lr uniforme 3e-6 ces paramètres neufs restent à leur
+initialisation (cf. `probe_oracle` section [1] et le budget Adam). Le log
+`[upd]` affiche `klSL1` = KL(pi‖SL) mesurée sur les états d'entraînement
+(oracle présent) : c'est l'indicateur de réveil de la voie oracle. Diagnostic
+complet, recette et critères de passage : `RECOMMANDATIONS.md` de ce dossier.
 
 Le checkpoint exporté est évalué et déployé sans oracle. Le trainer entraîne
 uniquement la policy discard; les autres têtes SL restent figées, comme dans
