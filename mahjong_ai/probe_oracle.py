@@ -496,8 +496,10 @@ def main():
             pb = max(grads['PG_bruit']['cols_rms'], 1e-30)
             pd = grads['PG_defense']['cols_rms']
             fk = grads['frein_KL']['cols_rms']
-            print(f'    taux de deal-in attendu (somme pi*risk) : '
-                  f'{float((F.log_softmax(masked_logits(policy.net(torch.as_tensor(obs, device=device),), torch.as_tensor(mask, device=device), 1.0), -1).exp() * risk_f).sum(-1).mean()):.4f}')
+            # FIX v3 : le print redondant qui reference risk_f (local a
+            # gradient_pressure) hors de portee est supprime -> NameError.
+            # La valeur est deja affichee juste au-dessus via
+            # grads['expected_dealin'] (meme quantite : somme pi*risk).
             if gr > 3.0 * pb:
                 print(f'    -> le risque evitable se projette {gr / pb:.1f}x '
                       'au-dessus du bruit : une perte auxiliaire de risque '

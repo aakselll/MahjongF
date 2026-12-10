@@ -180,6 +180,84 @@ une tête aux (conv 1×1 sur la sortie du tronc) ; `ppo_update` ajoute
 **Ne pas implémenter avant d'avoir mesuré le plan A** : la sonde [5]
 (`grad_risque`) dit déjà si cette perte aura de la traction sur les colonnes.
 
+## 4bis. Plan B IMPLÉMENTÉ (v3) — supervision CE anti deal-in
+
+Implémentation effective (différente de l'esquisse §4, plus simple et plus
+directe : pas de tête auxiliaire, la supervision attaque la POLICY elle-même)
+— décision motivée par le run lrA (sonde step 220) : PG_defense 1.3e-5 vs
+PG_bruit 1.0e-4 sur les colonnes (SNR 1/8), et érosion des colonnes
+kaiming std 0.102 -> 0.022 par les pics de beta (0.512) du controller.
+
+- **Labels exacts** : réutilisation de la machinerie RL3 existante —
+  `rl2.priv.extract` calcule par décision, sur le VRAI état et AVANT
+  l'action, `aux['wt']` = tuiles attendues par un adversaire tenpai
+  non-furiten (= deal-in exact ronnable). Furiten géré (pas de faux
+  danger), mains à combos ouvertes ignorées (borne basse). Activé par
+  `collector.collect_priv` (local) et `cfg['priv_labels']` (workers).
+- **Transport** : `AdvantageEstimator(collect_aux=True)` porte `aux` dans
+  le batch SANS toucher aux features de baseline (priv reste False).
+- **Perte** (`rl2.update.ppo_update(lambda_dealin=...)`) : sur les états
+  avec >= 1 tuile deal-in légale ET >= 1 tuile sûre légale, cible =
+  π_SL renormalisée sur les tuiles non-deal-in ; perte CE(π ‖ cible)
+  ajoutée à la loss PPO. Sur les états où le SL évite déjà le deal-in la
+  cible ~ π_SL : le gradient se concentre sur les états à marge. Signal
+  dense, variance ~0, et il ne passe QUE par les colonnes oracle (seules
+  features distinguant une tuile deal-in exacte). Actif uniquement quand
+  gamma = 1 (plans complets) ; lambda auto-désactivé sinon.
+- **Controller KL** : `--beta-warmup N` (beta figé à beta-min pendant la
+  supervision — elle fait monter klSL1 VOLONTAIREMENT) et `--beta-max`
+  (plafonne les pics qui ont érodé les colonnes dans lrA).
+- **Fix resume** : la CLI reprend la main sur `lr_current`/`beta_ref_current`
+  (bug lrA : `--lr 3e-6` remplacé en silence par 1e-4 du checkpoint →
+  klSL0 ×20 et pics de beta). Le mismatch est logué.
+- **Fix sonde v3** : NameError `risk_f` supprimé (print redondant hors
+  portée dans `[5]`).
+- **Métriques [upd]** : `aux=` (CE moyenne sur états supervisés),
+  `dirisk=` (taux de deal-in attendu sous la policy courante — doit
+  décroître), `ndeal=` (états supervisés dans le batch).
+- **Tests** : `rl2_oracle.test_oracle` — 12 tests verts, dont preuve de
+  direction (dirisk baisse sous supervision seule) et smoke e2e sur le
+  vrai simulateur (labels priv -> batch -> ppo_update).
+
+### Commande de smoke (PowerShell, run NEUF, ~2-3 h)
+
+```powershell
+python -m mahjong_ai.rl2_oracle.train `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --sl-frozen checkpoints\sl_unified `
+  --grp-checkpoint checkpoints\grp_tonpusen.pt `
+  --output-dir checkpoints\rl2_oracle_planB_smoke `
+  --reward-mode grp --train-blocks 3 `
+  --lr 3e-6 --lr-oracle 3e-4 `
+  --beta-ref 0.02 --beta-min 0.001 --beta-max 0.128 --beta-warmup 120 `
+  --kl-target 0.01 --target-kl 0.005 `
+  --lambda-dealin 1.0 --oracle-init kaiming `
+  --oracle-frac 0.35 --transition-frac 0.35 `
+  --total-updates 150 --eval-every 50 --eval-games 400 `
+  --serve 0.0.0.0:16384 --local-workers 6 --worker-n-envs 16 `
+  --min-workers 6 --max-staleness 0 `
+  --final-export checkpoints\rl2_oracle_planB_smoke\export\discard.pt
+```
+
+(`--lr 3e-6` : valeur du plan A §3 — PAS 1e-4, cf. l'accident lrA ;
+kaiming pour donner un signal non nul aux colonnes dès le step 0.)
+
+### Critères de succès du smoke (sonde `python -m mahjong_ai.probe_oracle`
+sur `latest.pt`, logs [upd]) :
+
+1. `dirisk=` décroît dès les premières updates (0.017 -> < 0.010) et
+   `aux=` décroît ; `ndeal` ~ 10-20 % de n.
+2. Sonde [2] : accord top-1 L1 vs L0 <= ~97 % (au lieu de 99.5 %) et
+   KL(L1‖L0) >= 0.01.
+3. Sonde [4] : top-1 du checkpoint = deal-in exact <= ~3 % des états à
+   risque (vs 8.3 %), `dirisk` sonde en baisse.
+4. `[EVAL-ORACLE]` : delta devient positif et > `[EVAL0]` — le test qui
+   PROUVE que le gain vient de l'oracle.
+5. Échec : `aux=`/`dirisk=` stagnent après ~60 updates -> augmenter
+   `--lambda-dealin` à 2.0, ou vérifier `ndeal` (labels absents ? si
+   `ndeal=0` : `priv_labels` n'atteint pas les workers — vérifier le log
+   de lancement).
+
 ## 5. Ce qui ne changera rien (à ne pas refaire)
 
 - Relancer kaiming1/zero plus longtemps à lr 3e-6 : le budget Adam rend le

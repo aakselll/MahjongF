@@ -9,8 +9,13 @@ import torch
 from mahjong_ai.agents.suphx_cnn import (
     N_CHANNELS, ORACLE_DIM, build_model,
 )
+from mahjong_ai.rl2.advantage import AdvantageEstimator
 from mahjong_ai.rl2.dist import Hub, RemoteCollector
 from mahjong_ai.rl2.evaluate import paired_eval
+from mahjong_ai.rl2.policy import masked_logits
+from mahjong_ai.rl2.priv import PRIV_DIM
+from mahjong_ai.rl2.collector import ROUND_FEAT_DIM
+from mahjong_ai.rl2.update import ppo_update
 from mahjong_ai.rl2.worker import Runtime
 from mahjong_ai.rl2_oracle.collector import (
     OracleCollector, compose_oracle_observation,
@@ -280,6 +285,162 @@ def test_worker_runtime_applies_oracle_gamma_per_task():
     assert runtime.col.eval_gamma == 1.0
 
 
+# ------------------------------------------------------------------ #
+# [PLAN B] supervision dense anti deal-in
+# ------------------------------------------------------------------ #
+class _MockNet(torch.nn.Module):
+    """Réseau jouet (B, C, 34) -> (B, 34), même contrat que le trunk SL."""
+
+    def __init__(self, c):
+        super().__init__()
+        self.conv = torch.nn.Conv1d(c, 34, kernel_size=1)
+        self.head = torch.nn.Linear(34, 34)
+
+    def forward(self, x):
+        return self.head(self.conv(x).mean(-1))
+
+
+class _MockPolicy:
+    """Le strict minimum requis par ppo_update/ref_logprobs."""
+
+    def __init__(self):
+        self.temperature = 0.8
+        self.net = _MockNet(N_CHANNELS + ORACLE_DIM)
+        self.ref = _MockNet(N_CHANNELS + ORACLE_DIM)
+        for p in self.ref.parameters():
+            p.requires_grad_(False)
+        self.ref.eval()
+
+    def eval(self):
+        self.net.eval()
+
+    def trainable_parameters(self):
+        return [p for p in self.net.parameters() if p.requires_grad]
+
+    def log_probs(self, obs, mask):
+        lg = masked_logits(self.net(obs), mask, self.temperature)
+        return torch.nn.functional.log_softmax(lg, dim=-1)
+
+
+def _mock_batch(n=64, n_dealin=24, seed=0):
+    """Batch synthétique : n_dealin états avec >=1 deal-in légal ET >=1
+    tuile sûre légale (états supervisés par le plan B)."""
+    rng = np.random.RandomState(seed)
+    c = N_CHANNELS + ORACLE_DIM
+    obs = (rng.randn(n, c, 34) * 0.05).astype(np.float16)
+    mask = np.zeros((n, 34), np.float16)
+    for i in range(n):
+        mask[i, rng.choice(34, size=int(rng.randint(5, 14)),
+                           replace=False)] = 1.0
+    action = np.array([int(rng.choice(np.flatnonzero(mask[i])))
+                       for i in range(n)], dtype=np.int64)
+    n_leg = mask.sum(1, keepdims=True)
+    logp_old = np.where(mask > 0.5,
+                        -np.log(np.maximum(n_leg, 1.0)),
+                        -1e4).astype(np.float32)
+    wt = np.zeros((n, 34), np.uint8)
+    valid = np.zeros(n, bool)
+    for i in range(n_dealin):
+        wt[i, np.flatnonzero(mask[i])[0]] = 1    # 1re légale = deal-in exact
+        valid[i] = True
+    return {
+        'obs': obs, 'mask': mask, 'action': action,
+        'logp_old_all': logp_old,
+        'adv': (rng.randn(n) * 0.1).astype(np.float32),
+        'aux': {'oh': np.zeros((n, 3, 34), np.uint8), 'wt': wt,
+                'tp': np.zeros((n, 3), np.uint8), 'rk': np.zeros(n, np.int64),
+                'valid': valid},
+        'info': {'n': n},
+    }
+
+
+def test_ppo_update_dealin_supervision_runs_and_tracks():
+    policy = _MockPolicy()
+    optimizer = torch.optim.Adam(policy.net.parameters(), lr=1e-3)
+    batch = _mock_batch()
+
+    metrics = ppo_update(policy, optimizer, batch, 'cpu', epochs=1,
+                         minibatch=32, target_kl=0, lambda_dealin=1.0)
+    assert metrics['n_dealin'] == 24
+    assert metrics['aux'] > 0.0
+    assert 0.0 <= metrics['dirisk'] <= 1.0
+    assert np.isfinite(metrics['aux']) and np.isfinite(metrics['dirisk'])
+
+    # lambda_dealin=0 -> aucune supervision, aucune métrique deal-in
+    optimizer.zero_grad()
+    metrics0 = ppo_update(policy, optimizer, batch, 'cpu', epochs=1,
+                          minibatch=32, target_kl=0, lambda_dealin=0.0)
+    assert metrics0['aux'] == 0.0 and metrics0['dirisk'] == 0.0
+    assert metrics0['n_dealin'] == 0
+
+    # batch sans labels (collect_priv désactivé) -> silencieux, pas d'erreur
+    batch_sans = dict(batch)
+    batch_sans.pop('aux')
+    metrics1 = ppo_update(policy, optimizer, batch_sans, 'cpu', epochs=1,
+                          minibatch=32, target_kl=0, lambda_dealin=1.0)
+    assert metrics1['aux'] == 0.0 and metrics1['n_dealin'] == 0
+
+
+def test_ppo_update_dealin_supervision_reduces_expected_dealin():
+    """Direction du gradient : la supervision CE vers pi|tuiles sûres doit
+    faire BAISSER le taux de deal-in attendu sous la policy courante."""
+    torch.manual_seed(11)
+    policy = _MockPolicy()
+    optimizer = torch.optim.Adam(policy.net.parameters(), lr=5e-3)
+    batch = _mock_batch(n=128, n_dealin=96, seed=3)
+    batch['adv'] = np.zeros_like(batch['adv'])   # PG muet : supervision seule
+
+    first = ppo_update(policy, optimizer, batch, 'cpu', epochs=2,
+                       minibatch=64, target_kl=0, beta_ref=0.0,
+                       lambda_dealin=1.0)
+    last = None
+    for _ in range(4):
+        last = ppo_update(policy, optimizer, batch, 'cpu', epochs=2,
+                          minibatch=64, target_kl=0, beta_ref=0.0,
+                          lambda_dealin=1.0)
+    assert last['dirisk'] < first['dirisk'], (
+        f"dirisk n'a pas baissé : {first['dirisk']:.4f} -> {last['dirisk']:.4f}")
+    assert last['aux'] < first['aux']
+
+
+def _mock_episode(n_trans=4):
+    """Épisode synthétique conforme à advantage.build (labels aux inclus)."""
+    trans = []
+    for i in range(n_trans):
+        wt = np.zeros(34, np.uint8)
+        wt[i] = 1
+        trans.append({
+            'seat': 0, 'round': 0,
+            'obs': np.zeros((N_CHANNELS + ORACLE_DIM, 34), np.float16),
+            'mask': np.ones(34, np.float16),
+            'action': 0,
+            'logp_all': np.full(34, -np.log(34), np.float32),
+            'danger': (0.0, 0.0),
+            'priv': np.zeros(PRIV_DIM, np.float32),
+            'aux': {'oh': np.zeros((3, 34), np.uint8), 'wt': wt,
+                    'tp': np.zeros(3, np.uint8)},
+        })
+    return {'game_id': 0, 'seed': 0, 'learners': [0],
+            'final_rank': {0: 1}, 'final_scores': [0.0, 0.0, 0.0, 0.0],
+            'n_rounds': 1, 'outcomes': {}, 'transitions': trans,
+            'round_rewards': {(0, 0): 1.0},
+            'round_ctx': {(0, 0): np.zeros(ROUND_FEAT_DIM, np.float32)},
+            'grp_ctx': {(0, 0): 0.0}, 'opps': {}}
+
+
+def test_advantage_carries_dealin_labels_only_when_enabled():
+    episode = _mock_episode()
+
+    batch = AdvantageEstimator(collect_aux=True).build([episode])
+    assert batch is not None and batch['aux'] is not None
+    assert batch['aux']['wt'].shape == (4, 34)
+    assert batch['aux']['wt'][0, 0] == 1
+    assert bool(batch['aux']['valid'].all())
+
+    plain = AdvantageEstimator().build([episode])
+    assert plain is not None and plain['aux'] is None
+
+
 if __name__ == '__main__':
     torch.set_num_threads(1)
     tests = [
@@ -292,6 +453,9 @@ if __name__ == '__main__':
         test_compose_oracle_observation_validates_and_masks,
         test_remote_oracle_gamma_reaches_worker_tasks,
         test_worker_runtime_applies_oracle_gamma_per_task,
+        test_ppo_update_dealin_supervision_runs_and_tracks,
+        test_ppo_update_dealin_supervision_reduces_expected_dealin,
+        test_advantage_carries_dealin_labels_only_when_enabled,
     ]
     for test in tests:
         test()

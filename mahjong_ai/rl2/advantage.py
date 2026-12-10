@@ -143,11 +143,16 @@ class RidgeBaseline:
 class AdvantageEstimator:
     def __init__(self, rho=0.0, adv_clip=4.0, scale_momentum=0.9,
                  window=60000, lam=50.0, use_baseline=True,
-                 ctrl_momentum=0.9, priv=False):
+                 ctrl_momentum=0.9, priv=False, collect_aux=False):
         # [RL3] priv=True : la baseline reçoit les features privilégiées
         # (état caché au moment de la décision, jamais l'action -> sans
         # biais) et le batch porte les labels auxiliaires.
         self.priv = bool(priv)
+        # [PLAN B] collect_aux=True : le batch porte les labels auxiliaires
+        # (aux['wt'] = tuiles attendues par un adversaire tenpai non-furiten
+        # = deal-in exact) SANS toucher aux features de baseline. C'est le
+        # transport de la supervision dense anti deal-in de rl2_oracle.
+        self.collect_aux = bool(collect_aux)
         self.rho, self.adv_clip = rho, adv_clip
         self.scale_momentum = scale_momentum
         self.baseline = RidgeBaseline(window=window, lam=lam)
@@ -230,6 +235,7 @@ class AdvantageEstimator:
                     pv = t.get('priv')
                     f.append(np.zeros(PRIV_DIM, np.float32) if pv is None
                              else np.asarray(pv, np.float32))
+                if self.priv or self.collect_aux:   # labels aux [RL3/PLAN B]
                     ax = t.get('aux')
                     aux_l['valid'].append(ax is not None)
                     aux_l['oh'].append(ax['oh'] if ax is not None
@@ -275,7 +281,7 @@ class AdvantageEstimator:
         # EV totale (headline) : variance restante vs G BRUT (avant contrôle)
         ev_tot = 1.0 - float(A.var()) / max(float(G.var()), 1e-8)
         aux_b = None
-        if self.priv and any(aux_l['valid']):                   # [RL3]
+        if (self.priv or self.collect_aux) and any(aux_l['valid']):
             aux_b = {'oh': np.stack(aux_l['oh']), 'wt': np.stack(aux_l['wt']),
                      'tp': np.stack(aux_l['tp']),
                      'rk': np.asarray(aux_l['rk'], np.int64),

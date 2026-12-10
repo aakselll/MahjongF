@@ -66,14 +66,29 @@ def measure(policy, batch, device, chunk=512, max_n=None):
 
 def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
                clip_eps=0.1, target_kl=0.003, beta_ref=0.1, ent_coef=0.0,
-               grad_clip=0.5, measure_gns=False):
+               grad_clip=0.5, measure_gns=False, lambda_dealin=0.0):
     N = len(batch['action'])
     if N < 16:
         return None
     T = _tensors(batch, device)
+    # [PLAN B] labels de deal-in exacts, portés par le batch quand le
+    # collector a collect_priv=True : aux['wt'][t] = 1 si la tuile t est
+    # attendue par un adversaire tenpai NON-furiten (ron possible) ; calcul
+    # du VRAI état dans rl2.priv.extract, AVANT l'action -> sans biais.
+    # La supervision n'est active qu'en phase gamma=1 (le trainer passe
+    # lambda_dealin=0 sinon) : les états observés portent alors les plans
+    # oracle COMPLETS, seule façon pour les colonnes d'apprendre le mapping
+    # "main adverse visible -> fuire le deal-in".
+    aux = batch.get('aux')
+    wt = valid = None
+    if lambda_dealin > 0 and aux is not None:
+        wt = torch.as_tensor(np.asarray(aux['wt']), dtype=torch.float32)
+        valid = torch.as_tensor(np.asarray(aux['valid']), dtype=torch.bool)
+        if not bool(valid.any()):
+            wt = valid = None
     lp_ref = ref_logprobs(policy, T['obs'], T['mask'], device)
-    keys = ('pg', 'kl_ref', 'ent', 'clip', 'gnorm')
-    hist = {k: [] for k in keys}
+    keys = ('pg', 'kl_ref', 'ent', 'clip', 'gnorm', 'aux', 'dirisk')
+    hist = {k: [] for k in keys}         # [plan B] aux/dirisk vides si off
     kl_old_hist = []
     stopped = False
     stop_epoch = 0
@@ -103,6 +118,29 @@ def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
             ent = (-(lp_all.exp() * lp_all).sum(-1)).mean()
             loss = pg + beta_ref * kl_ref - ent_coef * ent
 
+            # [PLAN B] supervision dense anti deal-in : cible = pi_SL
+            # renormalisée sur les tuiles légales NON deal-in (garde les
+            # préférences offensives du SL parmi les tuiles sûres). Sur les
+            # états où le SL évite déjà le deal-in, la cible ~ pi_SL : le
+            # gradient se concentre automatiquement sur les états à marge.
+            # Signal dense, variance ~0, ~100x plus fort que le PG bruité
+            # (cf. probe_oracle [5] : PG_defense 1.3e-5 vs PG_bruit 1.0e-4),
+            # et il ne passe que par les colonnes oracle (seules features qui
+            # distinguent une tuile deal-in exacte).
+            aux_loss = None
+            if wt is not None:
+                wt_i = wt[idx].to(device)
+                val_i = valid[idx].to(device)
+                safe = (wt_i <= 0.5) & (m > 0.5)      # légales non deal-in
+                hb = (val_i & (wt_i > 0.5).any(-1)     # >= 1 deal-in légal
+                      & safe.any(-1))                  # et >= 1 tuile sûre
+                if bool(hb.any()):
+                    with torch.no_grad():
+                        tgt = lq.exp() * safe
+                        tgt = tgt / tgt.sum(-1, keepdim=True).clamp_min(1e-8)
+                    aux_loss = (-(tgt * lp_all).sum(-1))[hb].mean()
+                    loss = loss + lambda_dealin * aux_loss
+
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             # [T10] gradient noise scale (McCandlish et al. 2018) : cloné
@@ -130,17 +168,27 @@ def ppo_update(policy, optimizer, batch, device, epochs=2, minibatch=1024,
                     ((ratio - 1).abs() > clip_eps).float().mean().item())
                 hist['gnorm'].append(float(gn))
                 kl_old_hist.append(kl_old)
+                if aux_loss is not None:                # [plan B] métriques
+                    hist['aux'].append(float(aux_loss))
+                    hist['dirisk'].append(float(
+                        (lp_all.exp() * wt_i).sum(-1)[hb].mean()))
             if target_kl and kl_old > 1.5 * target_kl:
                 stopped = True
                 stop_epoch = ep + 1
                 break
         if stopped:
             break
-    out = {k: float(np.mean(v)) for k, v in hist.items()}
+    out = {k: float(np.mean(v)) for k, v in hist.items() if v}
     out['kl_old'] = float(kl_old_hist[-1])
     out['n_steps'] = n_steps
     out['early_stop'] = stopped
     out['n_epochs'] = (stop_epoch if stopped else epochs)
+    # [plan B] perte CE moyenne sur les états supervisés, taux de deal-in
+    # attendu sous la policy courante (doit -> 0) et nb d'états supervisés.
+    out['aux'] = float(np.mean(hist['aux'])) if hist['aux'] else 0.0
+    out['dirisk'] = float(np.mean(hist['dirisk'])) if hist['dirisk'] else 0.0
+    out['n_dealin'] = int((valid & (wt > 0.5).any(-1)).sum()) \
+        if wt is not None else 0
     if g_list:
         Gs = torch.stack(g_list)
         gbar = Gs.mean(0)

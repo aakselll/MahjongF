@@ -67,6 +67,24 @@ def build_parser():
     parser.add_argument('--kl-target', type=float, default=0.01)
     parser.add_argument('--beta-min', type=float, default=0.01)
     parser.add_argument('--beta-factor', type=float, default=2.0)
+    parser.add_argument('--beta-max', type=float, default=100.0,
+                        help='borne haute du controller KL. Protège les '
+                             'colonnes oracle des pics de beta qui les '
+                             'érodent (run lrA : pics à 0.512, std des '
+                             'colonnes 0.10 -> 0.02). Recommandé phase '
+                             'oracle : 0.128.')
+    parser.add_argument('--beta-warmup', type=int, default=0,
+                        help='[plan B] updates 1..N : beta figé à beta-min '
+                             'pour ne pas combattre la supervision dense '
+                             '(qui fait monter klSL1 volontairement). '
+                             'Recommandé : 120.')
+    parser.add_argument('--lambda-dealin', type=float, default=0.0,
+                        help='[plan B] poids de la supervision dense anti '
+                             'deal-in : CE(pi || pi_SL renormalisée sur les '
+                             'tuiles sûres) sur les états où les labels '
+                             'privilégiés révèlent >=1 deal-in exact légal. '
+                             'Active la collecte priv_labels (collector + '
+                             'workers). 0 = désactivé. Recommandé : 1.0.')
     parser.add_argument('--ent-coef', type=float, default=0.0)
     parser.add_argument('--grad-clip', type=float, default=0.5)
     parser.add_argument('--save-every', type=int, default=20)
@@ -190,6 +208,7 @@ def _train(args, ctx):
             'reward_mode': reward_mode,
             'oracle_init': args.oracle_init,
             'oracle_init_scale': args.oracle_init_scale,
+            'priv_labels': args.lambda_dealin > 0,     # [plan B] worker.py
         }
         hub, collector, procs = launch_hub(
             args, files, cfg, reward_mode, base_seed=args.seed)
@@ -202,8 +221,11 @@ def _train(args, ctx):
         collector = OracleCollector(
             policy, heads, grp=grp, n_envs=args.n_envs, seed=args.seed,
             reward_mode=reward_mode, device=device)
+        if args.lambda_dealin > 0:                     # [plan B] labels exacts
+            collector.collect_priv = True
     advantage = AdvantageEstimator(
-        rho=args.rho, use_baseline=not args.no_baseline)
+        rho=args.rho, use_baseline=not args.no_baseline,
+        collect_aux=args.lambda_dealin > 0)
 
     start_step = 0
     beta = args.beta_ref
@@ -214,11 +236,28 @@ def _train(args, ctx):
     if args.resume:
         _, resume_ckpt = _checkpoint_state(args.resume, device)
         start_step = int(resume_ckpt.get('step', 0))
-        beta = float(resume_ckpt.get('beta_ref_current', beta))
-        lr = float(resume_ckpt.get('lr_current', lr))
-        saved_lr_oracle = resume_ckpt.get('lr_oracle_current')
-        if saved_lr_oracle is not None:
-            lr_oracle = float(saved_lr_oracle)
+        # La CLI reste la source de vérité (bug lrA : --lr 3e-6 remplacé en
+        # silence par lr_current du checkpoint -> run mené à 1e-4, klSL0 x20
+        # et pics de beta à 0.512 qui ont érodé les colonnes oracle). On
+        # logue les valeurs du checkpoint, puis on impose la CLI.
+        saved = {'lr': resume_ckpt.get('lr_current'),
+                 'lr_oracle': resume_ckpt.get('lr_oracle_current'),
+                 'beta': resume_ckpt.get('beta_ref_current')}
+        if any(v is not None for v in saved.values()):
+            print(f"[resume] checkpoint lr={saved['lr']} lr_oracle="
+                  f"{saved['lr_oracle']} beta={saved['beta']} -> CLI imposée "
+                  f": lr={args.lr:g} "
+                  f"lr_oracle={'identique' if args.lr_oracle is None else f'{args.lr_oracle:g}'} "
+                  f"beta={args.beta_ref:g}", flush=True)
+        # CLI = source de vérité, systématiquement (lr et beta ont toujours
+        # une valeur concrète) ; lr_oracle garde la valeur du checkpoint si
+        # l'utilisateur ne passe pas --lr-oracle (back-compat None = uniforme).
+        lr = args.lr
+        beta = args.beta_ref
+        if args.lr_oracle is not None:
+            lr_oracle = args.lr_oracle
+        elif saved['lr_oracle'] is not None:
+            lr_oracle = float(saved['lr_oracle'])
         best_delta = float(resume_ckpt.get(
             'best_delta', resume_ckpt.get('delta_rank', 0.0)))
         best_path = os.path.join(args.output_dir, 'best.pt')
@@ -251,6 +290,12 @@ def _train(args, ctx):
           f'lr={lr:g} lr_oracle={lr_oracle_disp} '
           f'T={args.temperature} reward={collector.reward_mode} '
           f'updates={start_step}/{args.total_updates}', flush=True)
+    if args.lambda_dealin > 0:
+        print(f'[plan B] supervision anti deal-in active : '
+              f'lambda={args.lambda_dealin:g} beta-warmup={args.beta_warmup} '
+              f'beta-max={args.beta_max:g} labels=priv (aux[\'wt\']) '
+              f'-> suivi via aux=/dirisk=/ndeal= dans les logs [upd]',
+              flush=True)
 
     if start_step == 0:
         save_checkpoint(os.path.join(args.output_dir, 'latest.pt'), 0)
@@ -280,7 +325,12 @@ def _train(args, ctx):
             policy, optimizer, batch, device, epochs=args.epochs,
             minibatch=args.minibatch, clip_eps=args.clip_eps,
             target_kl=args.target_kl, beta_ref=beta,
-            ent_coef=args.ent_coef, grad_clip=args.grad_clip)
+            ent_coef=args.ent_coef, grad_clip=args.grad_clip,
+            # [plan B] supervision uniquement quand les plans oracle sont
+            # COMPLETS (phase gamma=1) : en transition, les plans sont masqués
+            # élément par élément et le mapping main->deal-in n'est plus
+            # apprenable ; ensuite (gamma=0) il n'y a plus rien à superviser.
+            lambda_dealin=(args.lambda_dealin if gamma >= 1.0 else 0.0))
         ppo_s = time.perf_counter() - stage_started
         sync_s = 0.0
         if hub is not None:
@@ -304,8 +354,13 @@ def _train(args, ctx):
         # phase gamma>0 quand la voie oracle se réveille. klSL0 (deploy,
         # oracle masqué) ne voit que les blocs+tête, jamais les colonnes.
         oracle_metrics = measure(policy, batch, device, max_n=2048)
-        if deploy_metrics['kl_ref'] > 1.5 * args.kl_target:
-            beta = min(beta * args.beta_factor, 100.0)
+        if args.beta_warmup and update <= args.beta_warmup:
+            # [plan B] ne pas combattre la supervision : la CE anti deal-in
+            # fait monter klSL1 VOLONTAIREMENT ; le controller réagirait en
+            # montant beta et éroderait la voie oracle (cf. run lrA).
+            beta = args.beta_min
+        elif deploy_metrics['kl_ref'] > 1.5 * args.kl_target:
+            beta = min(beta * args.beta_factor, args.beta_max)
         elif deploy_metrics['kl_ref'] < args.kl_target / 1.5:
             beta = max(beta / args.beta_factor, args.beta_min)
 
@@ -313,6 +368,11 @@ def _train(args, ctx):
         drift = policy.weight_drift()
         measure_s = time.perf_counter() - stage_started
         total_s = time.perf_counter() - update_started
+        dealin_s = ''
+        if args.lambda_dealin > 0 and metrics is not None:
+            dealin_s = (f"aux={metrics['aux']:.4f} "
+                        f"dirisk={metrics['dirisk']:.4f} "
+                        f"ndeal={metrics['n_dealin']} ")
         print(
             f'[upd {update:4d}] gamma={gamma:.3f} n={info["n"]} '
             f'rk={_rank_of_learners(episodes):.2f} '
@@ -325,7 +385,7 @@ def _train(args, ctx):
             f'clip={metrics["clip"]:.2f} gn={metrics["gnorm"]:.2f} '
             f'steps={metrics["n_steps"]}'
             f'{"*" if metrics["early_stop"] else ""} '
-            f'beta={beta:.3g} drift={drift:.2e} '
+            f'beta={beta:.3g} drift={drift:.2e} {dealin_s}'
             f'{"workers=" + str(hub.n_workers()) + " " if hub else ""}'
             f'[temps collecte={collect_s:.1f}s build={build_s:.1f}s '
             f'PPO={ppo_s:.1f}s sync={sync_s:.1f}s '
