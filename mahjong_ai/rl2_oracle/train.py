@@ -92,6 +92,12 @@ def build_parser():
     parser.add_argument('--eval-games', type=int, default=400)
     parser.add_argument('--rollback-sigma', type=float, default=2.0)
     parser.add_argument('--max-strikes', type=int, default=3)
+    parser.add_argument('--guard-start', type=int, default=0,
+                        help='no strike before this update (0 = guard active '
+                             'from the start)')
+    parser.add_argument('--guard-delta', type=float, default=None,
+                        help='delta floor: no strike while delta > guard-delta '
+                             '(None = statistical test only)')
     parser.add_argument('--oracle-frac', type=float, default=0.30,
                         help='fraction initial updates with gamma=1')
     parser.add_argument('--transition-frac', type=float, default=0.40,
@@ -435,6 +441,16 @@ def _train(args, ctx):
                     os.path.join(args.output_dir, 'best.pt'), update,
                     delta_rank=delta, se=se)
                 print(f'[BEST] delta={delta:+.3f} sauvegardé', flush=True)
+                strikes = 0
+            elif _significantly_worse(delta, se, args.rollback_sigma) and (
+                    update < args.guard_start
+                    or (args.guard_delta is not None
+                        and delta > args.guard_delta)):
+                print(
+                    f'[GARDE-FOU] gate actif : candidat pire (delta='
+                    f'{delta:+.3f}) mais strike désactivé '
+                    f'(upd={update}, guard-start={args.guard_start}, '
+                    f'guard-delta={args.guard_delta})', flush=True)
             elif _significantly_worse(delta, se, args.rollback_sigma):
                 strikes += 1
                 print(

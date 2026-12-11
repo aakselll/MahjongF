@@ -39,15 +39,19 @@ Mesures :
                  sure existe : c'est la marge minimale offerte par l'info
                  parfaite (borne basse : defense future/riichi non comptee).
   [5] PRESSION DE GRADIENT (nouveaux v2) : sur les memes etats, normes RMS
-                 des gradients des colonnes oracle et de la tete sous quatre
+                 des gradients des colonnes oracle et de la tete sous cinq
                  pertes reelles : (a) le frein KL(pi||SL) de l'entraineur,
                  (b) un PG "defense" PPO avec avantages -1 sur les deal-ins
                  echantillonnes, (b') le gradient du TAUX DE DEAL-IN ATTENDU
                  sum_a pi(a)*risk(a) (independant du sampling : c'est ce
                  qu'optimiserait une perte auxiliaire de risque = plan B),
-                 (c) un PG bruit +-1 (plancher). Si (b) <= (c) mais (b')
-                 fort, le PG pur ne suffit pas -> supervision dense requise.
-                 Si (a) domine tout, l'ancrage etouffe -> baisser beta.
+                 (c) un PG bruit +-1 (plancher), (d) v4 : la VRAIE perte CE
+                 anti deal-in du plan B (cible = pi_SL renormalisee hors
+                 deal-in, x --lambda-dealin, meme construction que
+                 rl2/update.py) - la composante CONSTANTE du gradient.
+                 Sous Adam, ce qui compte n'est pas la RMS instantanee mais
+                 la composante de signe constant : le bilan CE vs frein KL
+                 est imprime en fin de [5] et dans le verdict.
 """
 import argparse
 import os
@@ -278,8 +282,9 @@ def _group_grad_rms(policy, group):
     return (sq / max(cnt, 1)) ** 0.5 if cnt else 0.0
 
 
-def gradient_pressure(policy, obs, mask, actions, risk, device):
-    """[5] Normes de gradient des colonnes oracle / tete sous 4 pertes.
+def gradient_pressure(policy, obs, mask, actions, risk, device,
+                      lda_dealin=3.0):
+    """[5] Normes de gradient des colonnes oracle / tete sous 5 pertes.
 
     (a) frein_KL    : exact_kl(pi(.|x) || ref(.|x)) - la penalite de
                       l'entraineur, qui pousse les colonnes vers le silence ;
@@ -291,6 +296,11 @@ def gradient_pressure(policy, obs, mask, actions, risk, device):
                       meme sans deal-in echantillonne : c'est la pression
                       qu'exercerait une perte auxiliaire de risque ;
     (c) PG_bruit    : idem avec A = +-1 aleatoire (plancher de bruit).
+    (d) grad_CE     : la perte CE anti deal-in du plan B (x lda_dealin),
+                      cible = pi_SL renormalisee sur les tuiles legales non
+                      deal-in, moyennee sur les etats a marge (>= 1 deal-in
+                      legal ET >= 1 tuile sure) - identique a
+                      rl2/update.py lambda_dealin*aux_loss.
     Toutes les pertes sont des moyennes sur n -> normes comparables.
     """
     net, ref = policy.net, policy.ref
@@ -305,11 +315,16 @@ def gradient_pressure(policy, obs, mask, actions, risk, device):
         (-risk[np.arange(len(risk)), actions].astype(np.float32)),
         device=device)
     risk_f = torch.as_tensor(risk.astype(np.float32), device=device)
+    # [v4] masques de la perte CE (meme construction que rl2/update.py)
+    safe = torch.as_tensor((~risk) & (mask > 0.5), device=device)
+    hb = torch.as_tensor(
+        risk.any(-1) & (~risk & (mask > 0.5)).any(-1), device=device)
     with torch.no_grad():
         lq = F.log_softmax(masked_logits(ref(x), m, 1.0), dim=-1)
     out = {}
     for name, adv in (('frein_KL', None), ('PG_defense', adv_def),
-                      ('grad_risque', 'risque'), ('PG_bruit', adv_noise)):
+                      ('grad_risque', 'risque'), ('PG_bruit', adv_noise),
+                      ('grad_CE', 'ce')):
         net.zero_grad(set_to_none=True)
         lg = masked_logits(net(x), m, 1.0)
         lp_all = F.log_softmax(lg, dim=-1)
@@ -317,6 +332,14 @@ def gradient_pressure(policy, obs, mask, actions, risk, device):
             loss = exact_kl(lp_all, lq).mean()
         elif adv == 'risque':
             loss = (lp_all.exp() * risk_f).sum(-1).mean()
+        elif adv == 'ce':
+            if bool(hb.any()):
+                with torch.no_grad():
+                    tgt = lq.exp() * safe
+                    tgt = tgt / tgt.sum(-1, keepdim=True).clamp_min(1e-8)
+                loss = lda_dealin * (-(tgt * lp_all).sum(-1))[hb].mean()
+            else:
+                loss = lg.sum() * 0.0
         else:
             lp = lp_all.gather(1, a[:, None]).squeeze(1)
             loss = -(adv * lp).mean()
@@ -341,6 +364,10 @@ def main():
     p.add_argument('--probe-games', type=int, default=12,
                    help='parties reelles jouees pour collecter des obs '
                         '(~70-90 decisions du learner par partie)')
+    p.add_argument('--lambda-dealin', type=float, default=3.0,
+                   help='lambda de la supervision CE anti deal-in du run '
+                        '(pour la ligne grad_CE de [5] et le bilan des '
+                        'forces) ; mettre la valeur du run en cours')
     p.add_argument('--device', default='auto')
     p.add_argument('--seed', type=int, default=12345)
     args = p.parse_args()
@@ -483,12 +510,33 @@ def main():
     try:
         grads = gradient_pressure(policy, obs, mask, act,
                                   risk if real_obs and margin else
-                                  np.zeros((len(obs), 34), bool), device)
+                                  np.zeros((len(obs), 34), bool), device,
+                                  lda_dealin=args.lambda_dealin)
         for name, g in grads.items():
             if name == 'expected_dealin':
                 continue
             print(f'    {name:<11} : colonnes oracle RMS={g["cols_rms"]:.3e}  '
                   f'tete RMS={g["head_rms"]:.3e}')
+        print(f'    (grad_CE = perte CE anti deal-in x lambda='
+              f'{args.lambda_dealin:g}, meme construction que rl2/update.py)')
+        if real_obs and margin is not None and margin['n_danger'] >= 5:
+            ce_c = grads['grad_CE']['cols_rms']
+            ce_h = grads['grad_CE']['head_rms']
+            fk_c = grads['frein_KL']['cols_rms']
+            fk_h = grads['frein_KL']['head_rms']
+            beta_now = ck.get('beta_ref_current') or 0.001
+            print('    bilan des forces (composantes de signe constant) :')
+            print(f'      colonnes : CE(lambda)={ce_c:.3e}  '
+                  f'frein KL(beta={beta_now:g})={fk_c:.3e}  '
+                  f'net={ce_c - fk_c:+.3e}')
+            print(f'      tete     : CE(lambda)={ce_h:.3e}  '
+                  f'frein KL(beta={beta_now:g})={fk_h:.3e}  '
+                  f'net={ce_h - fk_h:+.3e}')
+            if args.lambda_dealin > 0:
+                print(f'      avec beta-min 1e-4 : colonnes net='
+                      f'{ce_c - fk_c * 1e-4 / max(beta_now, 1e-12):+.3e}  '
+                      f'tete net='
+                      f'{ce_h - fk_h * 1e-4 / max(beta_now, 1e-12):+.3e}')
         print(f'    taux de deal-in attendu sous la policy courante : '
               f'{grads["expected_dealin"]:.4f}')
         if real_obs and margin and margin['n_danger'] >= 5:
@@ -509,9 +557,9 @@ def main():
                       'echantillonnes suffisants) : le plan A peut suffire.')
             if pd <= 3.0 * pb and gr <= 3.0 * pb:
                 print('    -> ni le PG ni le risque ne se projettent mieux '
-                      'que du bruit sur les colonnes : la voie colonnes '
-                      'seules est bouchee -> plan B (tete auxiliaire + '
-                      'blocs entrainables) requis.')
+                      'que du bruit sur les colonnes : le PG seul ne '
+                      'suffira jamais ; la supervision CE (grad_CE '
+                      'ci-dessus) est le seul signal de signe constant.')
             if fk > 3.0 * max(gr, pd, 1e-30):
                 print("    le frein KL domine tout le reste : baisser "
                       "beta-min/beta-ref en phase oracle.")
@@ -532,10 +580,21 @@ def main():
               f'({100.0 * (1.0 - sens["agree01"]):.1f} % de decisions '
               f'changees, KL={sens["kl10"]:.3f}).')
     if at_init:
-        print(f"  les colonnes oracle sont A LEUR INITIALISATION "
-              f"(std {std_obs:.4f} ~ init kaiming {std_init:.4f}) : elles "
-              f"n'ont jamais bouge -> le PG n'a jamais eu le budget/lr pour "
-              f"les deplacer (lr ~3e-6 : deplacement Adam max ~3e-2/param).")
+        lo = ck.get('lr_oracle_current')
+        n_upd = int(ck.get('step') or 0)
+        if isinstance(lo, (int, float)) and lo > 0 and n_upd > 0:
+            n_steps = n_upd * 14
+            print(f"  les colonnes oracle sont A LEUR INITIALISATION "
+                  f"(std {std_obs:.4f} ~ init {std_init:.4f}) MALGRE un "
+                  f"budget Adam lr_oracle={lo:g} x ~{n_steps:,} pas "
+                  f"(deplacement possible ~{lo * n_steps:.2f}/parametre) : "
+                  f"le budget est disculpe -> c'est l'annulation des forces "
+                  f"(CE x frein KL, cf. bilan [5]) + marche aleatoire "
+                  f"(~{lo * n_steps ** 0.5:.3f}).")
+        else:
+            print(f"  les colonnes oracle sont A LEUR INITIALISATION "
+                  f"(std {std_obs:.4f} ~ init kaiming {std_init:.4f}) : elles "
+                  f"n'ont jamais bouge de facon consistante.")
     if real_obs and margin is not None and margin['n_danger'] >= 5 \
             and margin['margin'] > 0.03:
         print(f"  l'info parfaite offerte par l'oracle laisse au moins "
