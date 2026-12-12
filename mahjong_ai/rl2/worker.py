@@ -48,15 +48,23 @@ class Runtime:
                 if not os.path.isfile(dst):
                     shutil.copy2(path[h], dst)
         if cfg.get('oracle_rl2'):
-            from mahjong_ai.rl2_oracle.collector import OracleCollector
+            from mahjong_ai.rl2_oracle.collector import (
+                DangerPredictor, OracleCollector,
+            )
             from mahjong_ai.rl2_oracle.policy import OracleRLPolicy
+            danger_channel = bool(cfg.get('danger_channel', False))
+            if danger_channel and 'danger_head' not in path:
+                raise SystemExit(
+                    'cfg danger_channel=True sans fichier danger_head : '
+                    'relancer le learner avec --danger-head')
             self.policy = OracleRLPolicy(
                 path['sl_discard'], device,
                 train_blocks=cfg['train_blocks'],
                 temperature=cfg['temperature'],
                 init_from=path.get('init_policy'),
                 oracle_init=cfg.get('oracle_init', 'zero'),
-                oracle_scale=cfg.get('oracle_init_scale', 0.25))
+                oracle_scale=cfg.get('oracle_init_scale', 0.25),
+                danger_channel=danger_channel)
             collector_type = OracleCollector
         else:
             from mahjong_ai.rl2.policy import RLPolicy
@@ -72,6 +80,13 @@ class Runtime:
         self.col = collector_type(
             self.policy, heads, grp=grp, n_envs=n_envs,
             seed=seed, reward_mode=cfg['reward_mode'], device=device)
+        # [plan C] tête danger du canal d'entrée (le worker joue la policy,
+        # c'est lui qui compose l'observation 284 canaux).
+        if cfg.get('oracle_rl2') and cfg.get('danger_channel'):
+            from mahjong_ai.rl2_oracle.collector import DangerPredictor
+            self.col.danger_predictor = DangerPredictor(
+                path['danger_head'], self.policy.sl_net, device=device,
+                expected_arch=self.policy.arch)
         pool = [load_discard_net(path[n], device) for n in cfg.get('pool', [])]
         if cfg.get('pool_include_sl'):
             pool.append(self.policy.ref)
@@ -103,9 +118,19 @@ class Runtime:
         if hasattr(self.col, 'set_eval_oracle_gamma'):
             self.col.set_eval_oracle_gamma(task.get('oracle_gamma', 0.0))
         eps = self.col.play(n, mode='eval', learner_net=task['learner_net'],
-                            seeds=task['seeds'], seats=task['seats'])
-        return [trim_episode(e, keep_rounds=task.get('keep_rounds', False))
-                for e in eps]
+                            seeds=task['seeds'], seats=task['seats'],
+                            dealin_mask=bool(task.get('dealin_mask', False)))
+        trimmed = [trim_episode(e, keep_rounds=task.get('keep_rounds', False))
+                   for e in eps]
+        # [v5c] remonte les compteurs du masque au learner (éval distribuée) :
+        # attachés au 1er épisode de la tâche, agrégés par RemoteCollector.
+        if task.get('dealin_mask') and trimmed:
+            ms = getattr(self.col, '_mask_stats', None)
+            if ms is not None:
+                trimmed[0]['mask_stats'] = {
+                    'decisions': int(ms['decisions']),
+                    'applied': int(ms['applied'])}
+        return trimmed
 
 
 def _download(conn, manifest, cache_dir):

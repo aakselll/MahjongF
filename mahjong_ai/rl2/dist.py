@@ -97,6 +97,8 @@ def trim_episode(e, keep_rounds=False):
     out = {k: e[k] for k in keys}
     if keep_rounds:
         out['round_rewards'] = e.get('round_rewards', {})
+    if 'mask_stats' in e:            # [v5c] compteurs du masque (1er épisode)
+        out['mask_stats'] = e['mask_stats']
     return out
 
 
@@ -471,6 +473,7 @@ class RemoteCollector:
         self.opp_net = None
         self.oracle_gamma = 1.0
         self.eval_oracle_gamma = 0.0
+        self._mask_stats = None     # [v5c] stats du masque agrégées des workers
 
     def set_oracle_gamma(self, gamma):
         gamma = float(gamma)
@@ -504,7 +507,8 @@ class RemoteCollector:
 
     def play(self, n_games, n_learner_seats=1, mode='train',
              learner_net='policy', seeds=None, seats=None,
-             sample_opponents=False, opp_map=None, keep_rounds=False):
+             sample_opponents=False, opp_map=None, keep_rounds=False,
+             dealin_mask=False):
         hub = self.hub
         if mode == 'train':
             hub.n_learner_seats = n_learner_seats
@@ -522,10 +526,20 @@ class RemoteCollector:
                   'seats': [int(np.atleast_1d(s)[0]) if np.ndim(s) == 0 else
                             [int(x) for x in s] for s in seats[i:i + size]],
                   'oracle_gamma': self.eval_oracle_gamma,
-                  'keep_rounds': bool(keep_rounds)}
+                  'keep_rounds': bool(keep_rounds),
+                  'dealin_mask': bool(dealin_mask)}
                  for i in range(0, n, size)]
         results = hub.run_tasks(tasks)
         eps = [e for r in results for e in r]
+        # [v5c] agrège les compteurs du masque remontés par les workers ->
+        # train.py peut afficher masque=N/D même en mode distribué.
+        stats = {'decisions': 0, 'applied': 0}
+        for e in eps:
+            s = e.pop('mask_stats', None)
+            if s:
+                stats['decisions'] += int(s['decisions'])
+                stats['applied'] += int(s['applied'])
+        self._mask_stats = stats if dealin_mask else None
         for gid, e in enumerate(eps):
             e['game_id'] = gid
         return eps

@@ -10,7 +10,7 @@ import time
 import numpy as np
 import torch
 
-from mahjong_ai.agents.suphx_cnn import N_CHANNELS
+from mahjong_ai.agents.suphx_cnn import ORACLE_DIM, N_CHANNELS
 from mahjong_ai.rl2.advantage import AdvantageEstimator
 from mahjong_ai.rl2.collector import load_grp, load_heads
 from mahjong_ai.rl2.evaluate import paired_eval
@@ -18,7 +18,9 @@ from mahjong_ai.rl2.dist import (
     HEAD_NAMES, add_dist_args, launch_hub, stop_local_workers,
 )
 from mahjong_ai.rl2.update import measure, ppo_update
-from mahjong_ai.rl2_oracle.collector import OracleCollector
+from mahjong_ai.rl2_oracle.collector import (
+    DangerPredictor, OracleCollector,
+)
 from mahjong_ai.rl2_oracle.policy import (
     ORACLE_INPUT_CHANNELS, OracleRLPolicy, _checkpoint_state,
 )
@@ -90,6 +92,30 @@ def build_parser():
     parser.add_argument('--save-every', type=int, default=20)
     parser.add_argument('--eval-every', type=int, default=20)
     parser.add_argument('--eval-games', type=int, default=400)
+    parser.add_argument(
+        '--eval-dealin-mask', action='store_true',
+        help='[v5] éval supplémentaire EVAL-MASK : la candidate ne peut '
+             'pas défausser une tuile de deal-in EXACTE (labels priv, '
+             'furiten exclus) quand une tuile sûre légale existe. Mesure '
+             'la VALEUR de la défense parfaite sans aucun entraînement -> '
+             'borne haute du plan C. Le SL de référence n\'est jamais '
+             'masqué.')
+    parser.add_argument(
+        '--eval-only', action='store_true',
+        help='[v5] charge le checkpoint --resume, lance les évals '
+             '(EVAL-MASK si --eval-dealin-mask, EVAL-ORACLE, EVAL0) puis '
+             'sort sans entraîner.')
+    parser.add_argument(
+        '--danger-head', default=None,
+        help="[plan C v6] checkpoint danger_head.pt (tête de danger "
+             "supervisée par mahjong_ai.rl.train_danger_head sur le "
+             "TRONC SL figé) : ajoute un 5e canal d'entrée danger par "
+             "tuile à la policy (gamma=1 : labels wt exacts ; gamma<1 : "
+             "prédiction de la tête = déployable). Architecture passe à "
+             f"{N_CHANNELS}+{ORACLE_DIM}+1 = "
+             f"{N_CHANNELS + ORACLE_DIM + 1} canaux ; lambda-dealin "
+             "doit valoir 0 (le mapping danger->défausse est appris par "
+             "le PPO seul, la supervision CE est obsolète).")
     parser.add_argument('--rollback-sigma', type=float, default=2.0)
     parser.add_argument('--max-strikes', type=int, default=3)
     parser.add_argument('--guard-start', type=int, default=0,
@@ -130,11 +156,11 @@ def oracle_gamma(update, total_updates, oracle_frac, transition_frac):
     return 0.0
 
 
-def _deployment_batch(batch):
+def _deployment_batch(policy, batch):
     obs = np.asarray(batch['obs']).copy()
-    if obs.ndim != 3 or obs.shape[1] != ORACLE_INPUT_CHANNELS:
+    if obs.ndim != 3 or obs.shape[1] != policy.in_channels:
         raise ValueError(
-            f'expected batch observations with {ORACLE_INPUT_CHANNELS} '
+            f'expected batch observations with {policy.in_channels} '
             f'channels, got {obs.shape}')
     obs[:, N_CHANNELS:, :] = 0
     return {'obs': obs, 'mask': batch['mask']}
@@ -184,11 +210,22 @@ def _train(args, ctx):
     np.random.seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
 
+    danger_arch = args.danger_head is not None
+    if danger_arch and not os.path.isfile(args.danger_head):
+        raise SystemExit(f"checkpoint danger_head introuvable : "
+                         f"{args.danger_head}")
+    if danger_arch and args.lambda_dealin > 0:
+        raise SystemExit(
+            '--danger-head (plan C) et --lambda-dealin>0 (plan B) sont '
+            'incompatibles : le canal danger porte déjà l information, '
+            'la supervision CE sur les colonnes est obsolète. Utiliser '
+            '--lambda-dealin 0.')
     policy = OracleRLPolicy(
         args.sl_discard, device, train_blocks=args.train_blocks,
         temperature=args.temperature, init_from=args.resume,
         oracle_init=args.oracle_init,
-        oracle_scale=args.oracle_init_scale)
+        oracle_scale=args.oracle_init_scale,
+        danger_channel=danger_arch)
     reward_mode = args.reward_mode
     if reward_mode == 'grp' and not args.grp_checkpoint:
         print("[oracle] pas de GRP -> reward_mode 'score'", flush=True)
@@ -204,6 +241,7 @@ def _train(args, ctx):
             'sl_discard': args.sl_discard,
             'init_policy': args.resume,
             'grp': args.grp_checkpoint if reward_mode == 'grp' else None,
+            'danger_head': args.danger_head,          # [plan C] None -> ignoré
         }
         for head in HEAD_NAMES:
             files[head] = os.path.join(args.sl_frozen, f'{head}.pt')
@@ -215,6 +253,7 @@ def _train(args, ctx):
             'oracle_init': args.oracle_init,
             'oracle_init_scale': args.oracle_init_scale,
             'priv_labels': args.lambda_dealin > 0,     # [plan B] worker.py
+            'danger_channel': danger_arch,             # [plan C] worker.py
         }
         hub, collector, procs = launch_hub(
             args, files, cfg, reward_mode, base_seed=args.seed)
@@ -224,9 +263,15 @@ def _train(args, ctx):
         heads = load_heads(args.sl_frozen, device)
         grp = (load_grp(args.grp_checkpoint, device)
                if reward_mode == 'grp' else None)
+        danger_predictor = None
+        if danger_arch:
+            danger_predictor = DangerPredictor(
+                args.danger_head, policy.sl_net, device=device,
+                expected_arch=policy.arch)
         collector = OracleCollector(
             policy, heads, grp=grp, n_envs=args.n_envs, seed=args.seed,
-            reward_mode=reward_mode, device=device)
+            reward_mode=reward_mode, device=device,
+            danger_predictor=danger_predictor)
         if args.lambda_dealin > 0:                     # [plan B] labels exacts
             collector.collect_priv = True
     advantage = AdvantageEstimator(
@@ -295,13 +340,53 @@ def _train(args, ctx):
           f'{policy.arch["n_blocks"] - 1} + head; oracle input slice) '
           f'lr={lr:g} lr_oracle={lr_oracle_disp} '
           f'T={args.temperature} reward={collector.reward_mode} '
+          f'in_channels={policy.in_channels} '
           f'updates={start_step}/{args.total_updates}', flush=True)
+    if danger_arch:
+        print(f'[plan C] canal danger actif : head={args.danger_head} '
+              f"(gamma=1 : labels wt exacts ; gamma<1 : prédiction tête, "
+              f"déployable à gamma=0) — calendrier Suphx partagé avec les "
+              f"plans (oracle-frac {args.oracle_frac:g} / transition "
+              f"{args.transition_frac:g}) ; lambda-dealin=0", flush=True)
     if args.lambda_dealin > 0:
         print(f'[plan B] supervision anti deal-in active : '
               f'lambda={args.lambda_dealin:g} beta-warmup={args.beta_warmup} '
               f'beta-max={args.beta_max:g} labels=priv (aux[\'wt\']) '
               f'-> suivi via aux=/dirisk=/ndeal= dans les logs [upd]',
               flush=True)
+
+    if args.eval_only:
+        # [v5] mesure ponctuelle sur le checkpoint resume : EVAL-MASK
+        # (defense parfaite), EVAL-ORACLE (plans vus, libre) et EVAL0
+        # (deployable) sur les MEMES graines -> rangs SL rejoues une seule
+        # fois (cache partage).
+        seed_base = 20_000_000 + start_step * 1000
+        shared_cache = {}
+        plan = []
+        if args.eval_dealin_mask:
+            plan.append(('EVAL-MASK', dict(oracle_gamma=1.0,
+                                           dealin_mask=True)))
+        plan.append(('EVAL-ORACLE', dict(oracle_gamma=1.0)))
+        plan.append(('EVAL0', dict(oracle_gamma=0.0)))
+        for name, kw in plan:
+            t0 = time.perf_counter()
+            r = paired_eval(collector, args.eval_games, seed_base=seed_base,
+                            cache=shared_cache, **kw)
+            d, se = r['delta_rank'], r['se']
+            ident = r['identical']                     # [v5c] None toléré
+            ident_s = 'n/a' if ident is None else f'{ident:.3f}'
+            mask_s = ''
+            ms = getattr(collector, '_mask_stats', None)
+            if name == 'EVAL-MASK' and ms is not None:
+                mask_s = (f" masque={ms['applied']}"
+                          f"/{ms['decisions']} decisions")
+            print(f'[{name} {start_step}] rank cand={r["rank_cand"]:.3f} '
+                  f'SL={r["rank_sl"]:.3f} delta={d:+.3f}+-{se:.3f} '
+                  f'(IC95 [{d - 1.96 * se:+.3f},{d + 1.96 * se:+.3f}]) '
+                  f'identiques={ident_s} '
+                  f'temps={time.perf_counter() - t0:.1f}s{mask_s}',
+                  flush=True)
+        return
 
     if start_step == 0:
         save_checkpoint(os.path.join(args.output_dir, 'latest.pt'), 0)
@@ -354,7 +439,7 @@ def _train(args, ctx):
 
         stage_started = time.perf_counter()
         deploy_metrics = measure(
-            policy, _deployment_batch(batch), device, max_n=4096)
+            policy, _deployment_batch(policy, batch), device, max_n=4096)
         # [indicateur oracle] KL(pi||SL) mesurée SUR LES ÉTATS D'ENTRAÎNEMENT
         # (plans oracle présents) : c'est elle qui doit croître pendant la
         # phase gamma>0 quand la voie oracle se réveille. klSL0 (deploy,
@@ -419,6 +504,33 @@ def _train(args, ctx):
                 f'{oracle_delta + 1.96 * oracle_se:+.3f}]) '
                 f'identiques={oracle_evaluation["identical"]} '
                 f'temps={oracle_eval_s:.1f}s', flush=True)
+
+            if args.eval_dealin_mask:
+                # [v5] même graines que EVAL-ORACLE -> rangs SL déjà en
+                # cache, coût = parties de la candidate seulement.
+                eval_started = time.perf_counter()
+                mask_eval = paired_eval(
+                    collector, args.eval_games, seed_base=seed_base,
+                    cache=oracle_eval_cache, oracle_gamma=1.0,
+                    dealin_mask=True)
+                mask_eval_s = time.perf_counter() - eval_started
+                md, mse = mask_eval['delta_rank'], mask_eval['se']
+                mid = mask_eval['identical']           # [v5c] None toléré
+                mid_s = 'n/a' if mid is None else f'{mid:.3f}'
+                mask_s = ''
+                ms = getattr(collector, '_mask_stats', None)
+                if ms is not None:
+                    mask_s = (f" masque={ms['applied']}"
+                              f"/{ms['decisions']} decisions")
+                print(
+                    f'[EVAL-MASK {update}] '
+                    f'rank cand={mask_eval["rank_cand"]:.3f} '
+                    f'SL={mask_eval["rank_sl"]:.3f} '
+                    f'delta={md:+.3f}+-{mse:.3f} '
+                    f'(IC95 [{md - 1.96 * mse:+.3f},'
+                    f'{md + 1.96 * mse:+.3f}]) '
+                    f'identiques={mid_s} '
+                    f'temps={mask_eval_s:.1f}s{mask_s}', flush=True)
 
             eval_started = time.perf_counter()
             evaluation = paired_eval(

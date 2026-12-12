@@ -64,7 +64,7 @@ from mahjong_ai.agents.suphx_cnn import N_CHANNELS, ORACLE_DIM
 from mahjong_ai.envs.tiles import shanten_of
 from mahjong_ai.rl2.policy import exact_kl, masked_logits
 from mahjong_ai.rl2_oracle.policy import (
-    ORACLE_INPUT_CHANNELS, OracleRLPolicy, _checkpoint_state,
+    DANGER_DIM, ORACLE_INPUT_CHANNELS, OracleRLPolicy, _checkpoint_state,
 )
 
 ORACLE_CHANNEL_NAMES = ['main adv. 1', 'main adv. 2', 'main adv. 3',
@@ -89,14 +89,16 @@ def weight_report(policy):
     w = policy.net.trunk.input_conv.weight.detach()
     w_sl = policy.sl_net.trunk.input_conv.weight.detach()
     w_pub, w_or = w[:, :N_CHANNELS], w[:, N_CHANNELS:]
+    n_extra = int(w_or.shape[1])          # 4 plans (+ 1 danger, plan C)
+    w_plans = w_or[:, :ORACLE_DIM]
+    w_danger = w_or[:, ORACLE_DIM:]
     frozen_max = float((w_pub - w_sl).abs().max())
     sl_norm = float(w_sl.norm())
     pub_norm = float(w_pub.norm())
     or_norm = float(w_or.norm())
-    # FIX v2 : l'init kaiming est posee sur le bloc tronque (C, 4, 3, 1),
-    # donc fan_in = ORACLE_DIM * prod(dims spatiales) = 4 * 3 * 1 = 12
-    # (et non 283 comme dans la v1, ni 849 = 283*3 comme le poids complet).
-    fan_in = ORACLE_DIM * int(np.prod(w.shape[2:]))
+    # FIX v2 : l'init kaiming est posee sur le bloc tronque (C, n_extra, 3, 1)
+    # donc fan_in = n_extra * prod(dims spatiales) = n_extra * 3
+    fan_in = n_extra * int(np.prod(w.shape[2:]))
     kaiming_std = 0.25 * (2.0 / fan_in) ** 0.5   # oracle_scale par defaut
 
     print('=' * 72)
@@ -106,9 +108,16 @@ def weight_report(policy):
     print(f'    norme bloc public candidat       : {pub_norm:.3f}  '
           f'(max |diff| au SL = {frozen_max:.2e} -> '
           f'{"GEL OK" if frozen_max < 1e-6 else "GEL CASSE !"})')
-    print(f'    norme bloc ORACLE (4 colonnes)   : {or_norm:.3f}  '
+    print(f'    norme bloc ORACLE ({n_extra} colonnes)'
+          f'{" (4 plans + danger)" if n_extra > ORACLE_DIM else ""}   : '
+          f'{or_norm:.3f}  '
           f'({100.0 * or_norm / max(sl_norm, 1e-9):.2f} % du bloc public)')
-    print(f'    std colonnes oracle              : {float(w_or.std()):.4f}  '
+    if w_danger.shape[1]:
+        print(f'    std colonne DANGER (plan C)      : '
+              f'{float(w_danger.std()):.4f}  '
+              f'(norme {float(w_danger.norm()):.4f} ; '
+              f'std ~0 = le reseau n a JAMAIS lu le canal danger)')
+    print(f'    std colonnes oracle              : {float(w_plans.std()):.4f}  '
           f'(init kaiming*0.25 attendu ~{kaiming_std:.4f} [fan_in={fan_in}], '
           f'init zero = 0.0000)')
     print(f'    fraction |w_oracle| < 1e-6       : '
@@ -119,15 +128,19 @@ def weight_report(policy):
     print(f'    params entraînables              : {policy.n_trainable():,}')
     return {'oracle_std': float(w_or.std()), 'oracle_norm': or_norm,
             'kaiming_std': kaiming_std,
-            'frozen_ok': frozen_max < 1e-6, 'drift': drift}
+            'frozen_ok': frozen_max < 1e-6, 'drift': drift,
+            'danger_std': (float(w_danger.std())
+                           if w_danger.shape[1] else None)}
 
 
-def collect_real_observations(policy, n_games, device, seed):
+def collect_real_observations(policy, n_games, device, seed,
+                              danger_predictor=None):
     """[2a] Joue quelques parties en mode train (gamma=1) et retourne
-    (obs 283 canaux, mask 34, actions) des decisions du learner."""
+    (obs 283/284 canaux, mask 34, actions) des decisions du learner."""
     from mahjong_ai.rl2_oracle.collector import OracleCollector
     col = OracleCollector(policy, {}, n_envs=4, seed=seed,
-                          reward_mode='score', device=device)
+                          reward_mode='score', device=device,
+                          danger_predictor=danger_predictor)
     col.set_oracle_gamma(1.0)
     eps = col.play(n_games, 1, mode='train')
     trans = [t for e in eps for t in e['transitions']]
@@ -178,11 +191,13 @@ def sensitivity(policy, obs, mask, device):
 
 
 def per_channel_kl(policy, obs, mask, device):
-    """[3] KL(L1 || L_sans_canal_i) pour chaque plan oracle."""
+    """[3] KL(L1 || L_sans_canal_i) pour chaque canal ajoute (plans puis
+    danger si present)."""
     net = policy.net
+    n_extra = int(net.trunk.input_conv.weight.shape[1]) - N_CHANNELS
     out = []
     with torch.no_grad():
-        for c in range(ORACLE_DIM):
+        for c in range(n_extra):
             kls, agrees = [], []
             for s in range(0, len(obs), CHUNK):
                 x1 = torch.as_tensor(obs[s:s + CHUNK], device=device)
@@ -196,6 +211,57 @@ def per_channel_kl(policy, obs, mask, device):
                               .float().mean().item())
             out.append((float(np.mean(kls)), float(np.mean(agrees))))
     return out
+
+
+def danger_sensitivity(policy, predictor, obs, mask, device):
+    """[2bis, plan C] Le canal danger est-il LU, et la tete transfere-t-elle ?
+
+    Compare, sur les memes etats reels :
+      L_wt   : canal danger = labels exacts (tel que collecte en gamma=1)
+      L_pred : canal danger remplace par la prediction de la tete
+               (condition DEPLOYABLE, gamma=0)
+      L_zero : canal danger a zero (plans conserves)
+    + qualite de la tete sur ces etats : separation des predictions
+      entre tuiles legales deal-in (wt=1) et sures (wt=0).
+    """
+    net = policy.net
+    dcol = int(net.trunk.input_conv.weight.shape[1]) - 1   # dernier canal
+    wt = obs[:, dcol]
+    preds = predictor.probs(obs[:, :N_CHANNELS]).cpu().numpy()
+    acc_wp, acc_w0, kl_wp, kl_w0 = [], [], [], []
+    pos_p, neg_p = [], []
+    with torch.no_grad():
+        for s in range(0, len(obs), CHUNK):
+            x1 = torch.as_tensor(obs[s:s + CHUNK], device=device)
+            m = torch.as_tensor(mask[s:s + CHUNK], device=device)
+            legal = (m > 0.5).cpu().numpy()
+            w = wt[s:s + CHUNK]
+            xp = x1.clone()
+            xp[:, dcol] = torch.as_tensor(preds[s:s + CHUNK],
+                                          device=device)
+            xz = x1.clone()
+            xz[:, dcol] = 0.0
+            l_wt = masked_logits(net(x1), m, 1.0)
+            l_pred = masked_logits(net(xp), m, 1.0)
+            l_zero = masked_logits(net(xz), m, 1.0)
+            acc_wp.append((_legal_top1(l_wt, m) == _legal_top1(l_pred, m))
+                          .float().mean().item())
+            acc_w0.append((_legal_top1(l_wt, m) == _legal_top1(l_zero, m))
+                          .float().mean().item())
+            kl_wp.append(_mean_kl(l_wt, l_pred).mean().item())
+            kl_w0.append(_mean_kl(l_wt, l_zero).mean().item())
+            pos_p.append(preds[s:s + CHUNK][(w > 0.5) & legal])
+            neg_p.append(preds[s:s + CHUNK][(w <= 0.5) & legal])
+    pos = float(np.concatenate(pos_p).mean()) if pos_p else float('nan')
+    neg = float(np.concatenate(neg_p).mean()) if neg_p else float('nan')
+    return {'n': len(obs),
+            'acc_wt_pred': float(np.mean(acc_wp)),
+            'acc_wt_zero': float(np.mean(acc_w0)),
+            'kl_wt_pred': float(np.mean(kl_wp)),
+            'kl_wt_zero': float(np.mean(kl_w0)),
+            'pred_dealin': pos, 'pred_sure': neg,
+            'mean_wt': float(wt.mean()),
+            'wt_present': bool(wt.max() > 0)}
 
 
 def oracle_stats(obs):
@@ -368,6 +434,12 @@ def main():
                    help='lambda de la supervision CE anti deal-in du run '
                         '(pour la ligne grad_CE de [5] et le bilan des '
                         'forces) ; mettre la valeur du run en cours')
+    p.add_argument('--danger-head', default=None,
+                   help='[plan C v6] checkpoint danger_head.pt : sonde la '
+                        'policy 284 canaux (canal danger). Avec ce flag, '
+                        'les parties de collecte remplissent le canal '
+                        'danger (labels wt exacts a gamma=1) et [2bis] '
+                        'compare wt exact / prediction de la tete / zero.')
     p.add_argument('--device', default='auto')
     p.add_argument('--seed', type=int, default=12345)
     args = p.parse_args()
@@ -394,8 +466,15 @@ def main():
     else:
         print('  (lr_current absent du checkpoint : budget Adam non estime)')
 
+    danger_arch = args.danger_head is not None
     policy = OracleRLPolicy(args.sl_discard, device, train_blocks=0,
-                            temperature=1.0, init_from=args.checkpoint)
+                            temperature=1.0, init_from=args.checkpoint,
+                            danger_channel=danger_arch)
+    danger_predictor = None
+    if danger_arch:
+        from mahjong_ai.rl2_oracle.collector import DangerPredictor
+        danger_predictor = DangerPredictor(args.danger_head,
+                                           policy.sl_net, device=device)
     wr = weight_report(policy)
 
     print('=' * 72)
@@ -403,7 +482,8 @@ def main():
           f'(collecte gamma=1, decisions du learner)')
     try:
         obs, mask, act = collect_real_observations(
-            policy, args.probe_games, device, args.seed)
+            policy, args.probe_games, device, args.seed,
+            danger_predictor=danger_predictor)
         st = oracle_stats(obs)
         print(f'    {len(obs)} decisions collectees ; plans oracle : '
               f'moyenne={st["mean"]:.4f}, fraction tuiles>0 = '
@@ -423,8 +503,10 @@ def main():
               'indicatif seulement)')
         rng = np.random.RandomState(args.seed)
         n = 4096
-        obs = rng.randn(n, ORACLE_INPUT_CHANNELS, 34).astype(np.float32) * 0.1
-        obs[:, N_CHANNELS:] = (rng.rand(n, ORACLE_DIM, 34) > 0.8) * 0.25
+        n_extra = int(policy.net.trunk.input_conv.weight.shape[1]) \
+            - N_CHANNELS
+        obs = rng.randn(n, N_CHANNELS + n_extra, 34).astype(np.float32) * 0.1
+        obs[:, N_CHANNELS:] = (rng.rand(n, n_extra, 34) > 0.8) * 0.25
         mask = np.zeros((n, 34), np.float32)
         for i in range(n):
             mask[i, rng.choice(34, size=int(rng.randint(1, 14)),
@@ -448,11 +530,54 @@ def main():
           f'{sens["kl_deploy"]:.4f}   (= le klSL0 des logs [upd])')
 
     print('=' * 72)
-    print('[3] INFLUENCE PAR CANAL ORACLE (KL si canal mis a zero)')
+    print('[3] INFLUENCE PAR CANAL AJOUTE (KL si canal mis a zero)')
+    n_extra = int(policy.net.trunk.input_conv.weight.shape[1]) - N_CHANNELS
+    names = list(ORACLE_CHANNEL_NAMES)
+    if n_extra > ORACLE_DIM:
+        names.append('danger')
     for c, (kl_c, ag_c) in enumerate(
             per_channel_kl(policy, obs, mask, device)):
-        print(f'    canal {c} ({ORACLE_CHANNEL_NAMES[c]:<12}) : '
+        print(f'    canal {c} ({names[c]:<12}) : '
               f'KL={kl_c:.4f}  changement top-1={100.0 * (1.0 - ag_c):.2f} %')
+
+    # ---- [2bis] canal danger (plan C) ----
+    if danger_arch:
+        print('=' * 72)
+        print('[2bis] CANAL DANGER (labels wt vs prediction tete vs zero)')
+        try:
+            ds = danger_sensitivity(policy, danger_predictor, obs, mask,
+                                    device)
+            if not ds['wt_present']:
+                print('    !! canal danger tout nul dans les observations : '
+                      'la collecte gamma=1 n a pas rempli wt (verifier que '
+                      '--danger-head est bien passe) -> metriques sans '
+                      'objet')
+            else:
+                print(f'    usage du canal : accord top-1 wt vs zero = '
+                      f'{100.0 * ds["acc_wt_zero"]:.2f} %  '
+                      f'KL(wt||zero)={ds["kl_wt_zero"]:.4f}   '
+                      f'<= METRIC CLE plan C')
+                print(f'    transfert      : accord top-1 wt vs pred = '
+                      f'{100.0 * ds["acc_wt_pred"]:.2f} %  '
+                      f'KL(wt||pred)={ds["kl_wt_pred"]:.4f}')
+                print(f'    tete danger sur ces etats : p(deal-in) moyenne '
+                      f'{ds["pred_dealin"]:.3f} sur tuiles deal-in exactes '
+                      f'vs {ds["pred_sure"]:.3f} sur sures '
+                      f'(separation {ds["pred_dealin"] - ds["pred_sure"]:+.3f})')
+                if ds['acc_wt_zero'] >= 0.98:
+                    print('    -> le reseau IGNORE encore le canal danger '
+                          '(comme les plans) : verifier lr_oracle et le '
+                          'nombre d updates depuis le debut du run')
+                elif ds['acc_wt_pred'] >= 0.99:
+                    print('    -> le canal est lu mais la tete ne change '
+                          'rien a gamma=0 : surveiller le transfert '
+                          'pendant l anneal gamma')
+                else:
+                    print('    -> le canal danger est LU et la tete '
+                          'influence la policy : le plan C progresse.')
+        except Exception as exc:
+            print(f'    !! sensibilité danger impossible '
+                  f'({type(exc).__name__}: {exc})')
 
     # ---- [4] marge defensive exacte ----
     print('=' * 72)
@@ -584,13 +709,25 @@ def main():
         n_upd = int(ck.get('step') or 0)
         if isinstance(lo, (int, float)) and lo > 0 and n_upd > 0:
             n_steps = n_upd * 14
+            # [v5] lecture SNR : le bilan [5] compare des RMS de gradient
+            # sur UN batch ; sous Adam, un paramètre ne bouge que selon le
+            # gradient MOYEN inter-batch divisé par son RMS. La dérive
+            # observée des colonnes mesure directement ce rapport.
+            drift = max(std_obs ** 2 - std_init ** 2, 0.0) ** 0.5
+            budget = lo * n_steps
+            snr = drift / budget if budget > 0 else 0.0
             print(f"  les colonnes oracle sont A LEUR INITIALISATION "
-                  f"(std {std_obs:.4f} ~ init {std_init:.4f}) MALGRE un "
-                  f"budget Adam lr_oracle={lo:g} x ~{n_steps:,} pas "
-                  f"(deplacement possible ~{lo * n_steps:.2f}/parametre) : "
-                  f"le budget est disculpe -> c'est l'annulation des forces "
-                  f"(CE x frein KL, cf. bilan [5]) + marche aleatoire "
-                  f"(~{lo * n_steps ** 0.5:.3f}).")
+                  f"(std {std_obs:.4f} ~ init {std_init:.4f}, derive "
+                  f"~{drift:.3f} ~ marche aleatoire) MALGRE un budget Adam "
+                  f"lr_oracle={lo:g} x ~{n_steps:,} pas (deplacement "
+                  f"possible ~{budget:.2f}/parametre) : le budget est "
+                  f"disculpe. ATTENTION : le bilan [5] compare des RMS sur "
+                  f"UN batch ; sous Adam seul le gradient MOYEN inter-batch "
+                  f"compte, et sa composante constante sur les colonnes est "
+                  f"~{100.0 * snr:.1f} % du bruit (derive/budget) -> la "
+                  f"supervision CE ne se projette PAS de facon consistante "
+                  f"sur les colonnes a travers 16 blocs geles (pas de chemin "
+                  f"court). Le frein KL a beta-min n'est PAS le coupable.")
         else:
             print(f"  les colonnes oracle sont A LEUR INITIALISATION "
                   f"(std {std_obs:.4f} ~ init kaiming {std_init:.4f}) : elles "

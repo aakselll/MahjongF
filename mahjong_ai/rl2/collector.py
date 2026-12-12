@@ -186,6 +186,11 @@ class Collector:
         # [RL3] capture des signaux privilégiés (mains/attentes adverses)
         # sur chaque décision learner, AVANT l'action. Coût ~1 ms/décision.
         self.collect_priv = False
+        # [v5 EVAL-MASK] compteur du masque de défense exacte (éval seule) :
+        # decisions = décisions learner évaluées avec labels, applied =
+        # décisions où le masque a réellement été soustrait (>= 1 deal-in
+        # légal ET >= 1 tuile sûre légale).
+        self._mask_stats = {'decisions': 0, 'applied': 0}
 
     # ------------------------------------------------------------------ #
     def _opp_weight(self, idx):
@@ -227,7 +232,8 @@ class Collector:
 
     def play(self, n_games, n_learner_seats=1, mode='train',
              learner_net='policy', seeds=None, seats=None,
-             sample_opponents=False, opp_map=None, keep_rounds=False):
+             sample_opponents=False, opp_map=None, keep_rounds=False,
+             dealin_mask=False):
         """Joue n_games parties.
 
         mode='train' : learner échantillonné (T), transitions enregistrées.
@@ -240,10 +246,23 @@ class Collector:
                        [T1] : mêmes adversaires que la partie d'origine).
         keep_rounds  : sans effet en local (les épisodes complets sont
                        toujours retournés) ; utilisé par le mode distribué.
+        dealin_mask  : [v5 EVAL-MASK] éval uniquement : chaque décision
+                       learner de la POLICY candidate porte les labels de
+                       deal-in exacts (rl2.priv.extract, calculés AVANT
+                       l'action) ; _decide soustrait ces tuiles des logits
+                       quand une tuile sûre légale existe. Mesure la valeur
+                       de la défense parfaite sans aucun entraînement. Le
+                       SL de référence (learner_net='ref') n'est JAMAIS
+                       masqué.
         Retour : liste d'episodes (dict) triés par game_id.
         """
         collect = (mode == 'train')
         sample = (mode == 'train')
+        # [v5c] compteur du masque cumulé sur TOUT l'appel (avant : reset à
+        # chaque tick -> le masque=N/D affiché ne reflétait que le DERNIER
+        # tick, quasi toujours vide en fin de partie : masque=0/0 trompeur).
+        if dealin_mask and not collect and learner_net == 'policy':
+            self._mask_stats = {'decisions': 0, 'applied': 0}
         if seeds is None:
             seeds = [int(self.rng.randint(1, 2 ** 31 - 1))
                      for _ in range(n_games)]
@@ -275,6 +294,16 @@ class Collector:
                                 slot.opp_idx[seat] = self._sample_opponent()
                 active.append(slot)
                 nxt += 1
+            # [v5 EVAL-MASK / plan C] labels de deal-in exacts pour ce
+            # tick, sur le VRAI état du simulateur et AVANT la décision
+            # (même machinerie que la supervision plan B : furiten exclus,
+            # mains à combos ouvertes ignorées -> borne basse de la défense).
+            # Réfacturé en hook [v6] pour que l'OracleCollector (canal
+            # danger) y accroche aussi les labels wt du canal d'entrée.
+            if (dealin_mask and not collect and learner_net == 'policy') \
+                    or self._need_danger_labels(collect, learner_net):
+                self._pre_decision_labels(active, collect, learner_net,
+                                          dealin_mask)
             groups = {}
             for pos, slot in enumerate(active):
                 groups.setdefault(self._key(slot), []).append(pos)
@@ -315,6 +344,29 @@ class Collector:
         return done
 
     # ------------------------------------------------------------------ #
+    def _need_danger_labels(self, collect, learner_net):
+        """[v6 hook] True si les labels wt exacts doivent être calculés
+        avant chaque décision learner. Base : jamais (le canal danger est
+        une fonctionnalité de l'OracleCollector)."""
+        return False
+
+    def _pre_decision_labels(self, active, collect, learner_net,
+                             dealin_mask):
+        """[v5 EVAL-MASK / v6 plan C] extract_priv sur le vrai état du
+        simulateur, AVANT la décision : req['_dealin'] (masque d'éval) et
+        req['_wt'] (canal danger exact de l'OracleCollector)."""
+        want_wt = self._need_danger_labels(collect, learner_net)
+        for slot in active:
+            req = slot.req
+            if (req.get('action_type') == DISCARD
+                    and req['seat'] in slot.learners):
+                _, aux = extract_priv(slot.env.round_env,
+                                      req['seat'], req['mask'])
+                if dealin_mask and not collect:
+                    req['_dealin'] = (aux['wt'] > 0)
+                if want_wt:
+                    req['_wt'] = aux['wt']
+
     def _key(self, slot):
         t = slot.req['action_type']
         if t == DISCARD:
@@ -375,6 +427,7 @@ class Collector:
         # learner
         net = self.policy.net if learner_net == 'policy' else self.policy.ref
         lg = masked_logits(net(x), m, self.policy.temperature)
+        lg = self._apply_dealin_mask(lg, reqs, m, learner_net)
         logp = torch.log_softmax(lg, -1)
         if sample:
             a = torch.multinomial(logp.exp(), 1).squeeze(1)
@@ -390,6 +443,31 @@ class Collector:
                        for i in range(B)]
         return (a.cpu().numpy().astype(np.int64),
                 list(logp.cpu().numpy().astype(np.float32)), dangers)
+
+    def _apply_dealin_mask(self, lg, reqs, m, learner_net):
+        """[v5 EVAL-MASK] Soustrait les tuiles de deal-in EXACTES des logits
+        de la candidate quand une tuile sûre légale existe (sinon on ne
+        touche à rien : il faut toujours pouvoir défausser quelque chose).
+        No-op si les requêtes ne portent pas '_dealin' (entraînement, éval
+        sans flag, ou replay du SL de référence)."""
+        if learner_net != 'policy':
+            return lg
+        have = [('_dealin' in r) for r in reqs]
+        if not any(have):
+            return lg
+        dm = np.zeros((len(reqs), 34), dtype=bool)
+        for i, r in enumerate(reqs):
+            d = r.get('_dealin')
+            if d is not None:
+                dm[i] = d
+        risk = torch.as_tensor(dm, device=lg.device) & (m > 0.5)
+        apply = (risk.any(-1) & ((m > 0.5) & ~risk).any(-1)
+                 & torch.as_tensor(have, device=lg.device))
+        self._mask_stats['decisions'] += int(sum(have))
+        self._mask_stats['applied'] += int(apply.sum())
+        if bool(apply.any()):
+            lg = lg.masked_fill(risk & apply[:, None], -1e9)
+        return lg
 
     # ------------------------------------------------------------------ #
     def _after_step(self, slot, res):

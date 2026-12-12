@@ -258,7 +258,256 @@ sur `latest.pt`, logs [upd]) :
    `ndeal=0` : `priv_labels` n'atteint pas les workers — vérifier le log
    de lancement).
 
-## 5. Ce qui ne changera rien (à ne pas refaire)
+## 4ter. Bilan au step 250 (v4) — la supervision CE est ANNULÉE par le frein KL
+
+Mesures : sonde v4 sur `planB_lr1e4/latest.pt` (step 250), courbe `[upd]`
+121→242 (122 updates, λ=3, lr 1e-4 / lr_oracle 3e-4), evals 150/250.
+
+### Ce qui marche
+
+- **Le PPO seul récupère et dépasse le SL** : EVAL0 +0.000 (upd 150) →
+  **+0.026** (upd 250, best_delta) ; EVAL-ORACLE −0.028 → **+0.035**.
+  klSL0 contenu à ~0.005 < kl_target 0.01, agree0 0.978-0.980, aucun
+  early-stop (klold ≤ 0.0008), ev du critique devenu positif.
+- La plomberie reste parfaite (invariant zero-oracle exact, plans non
+  triviaux, gel du bloc public intact).
+
+### Ce qui ne marche pas (critères d'échec du §4bis réunis)
+
+- `dirisk` = **0.031 plat** sur 122 updates (pente +2.9e-6/update, t=+0.2) ;
+  `aux` = **0.705 plat** ; écart `klSL1−klSL0` = **0.0005 plat** (l'oracle
+  ne provoque AUCUNE déviation croissante) ; sonde : accord L1/L0 **99.44 %**,
+  KL(L1‖L0)=0.0001, colonnes à l'init (std 0.1024 vs 0.1021), canaux
+  individuels KL≈0.
+- Écart (EVAL-ORACLE − EVAL0) = +0.009 ≈ bruit : le gain actuel vient du
+  PPO, pas de l'oracle.
+
+### Diagnostic chiffré — annulation des forces, PAS un problème de budget
+
+Sonde [5] v4 (nouvelle ligne `grad_CE` = la vraie perte CE × λ, même
+construction que `rl2/update.py`) : sous Adam, seule la composante de
+SIGNE CONSTANT du gradient déplace un paramètre de façon utile.
+
+| niveau | poussée CE (λ=3) | frein KL (β=0.001) | net |
+|---|---|---|---|
+| colonnes | 3×1.0e-5 = 3.0e-5 | 5.3e-5 | **−2.3e-5 (frein 1.8:1)** |
+| tête | ~2.5e-3 | 1.3e-2 | **−1.1e-2 (frein 5:1)** |
+
+- **Budget Adam disculpé** : lr_oracle 3e-4 × ~1820 pas (130 updates) =
+  déplacement possible **0.55/paramètre** (5× le std d'init) ; le mouvement
+  mesuré correspond à une marche aléatoire pure (std prédite +0.8 %,
+  mesurée +0.3 %). Le plan A avait le mauvais budget ; le plan B v3 a le
+  bon budget mais la mauvaise balance des forces.
+- Combinaisons efficaces (nets de signe constant) :
+
+| λ \\ β-min | 0.001 | 1e-4 |
+|---|---|---|
+| 3 | colonnes −0.44, tête −0.81 (actuel : annulé) | colonnes +0.82, tête +0.47 (marges minces) |
+| 10 | colonnes +0.47, tête **−0.38** (tête encore annulée) | **colonnes +0.95, tête +0.84** |
+| 30 | colonnes +0.82, tête +0.47 | colonnes +0.98, tête +0.95 (PPO étouffé) |
+
+### Décision — relance `--resume` avec 3 changements CLI (upd 250→700)
+
+`--lambda-dealin 10` (au lieu de 3) **ET** `--beta-min 1e-4` (au lieu de
+0.001) — les deux sont nécessaires (voir table) — **ET** `--beta-warmup 700`
+(beta figé à beta-min pendant TOUTE la phase γ=1 ; le controller ne reprend
+qu'à l'anneal 700-1400, où kl_target/beta-max le recadrent). Tout le reste
+inchangé. Chaque flag UNE seule fois (la commande précédente avait
+`--beta-warmup 300` PUIS `120` : 120 a gagné silencieusement — même classe
+d'accident que le double `--lambda-dealin`).
+
+```powershell
+python -m mahjong_ai.rl2_oracle.train `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --sl-frozen checkpoints\sl_unified `
+  --grp-checkpoint checkpoints\grp_tonpusen.pt `
+  --output-dir checkpoints\rl2_oracle_planB_lr1e4 `
+  --reward-mode grp --train-blocks 3 `
+  --lr 1e-4 --lr-oracle 3e-4 --lambda-dealin 10 `
+  --beta-ref 0.02 --beta-min 0.0001 --beta-max 0.128 --beta-warmup 700 `
+  --kl-target 0.01 --target-kl 0.005 `
+  --oracle-init kaiming `
+  --oracle-frac 0.35 --transition-frac 0.35 `
+  --total-updates 2000 --eval-every 50 --eval-games 800 `
+  --guard-start 250 --guard-delta -0.15 `
+  --serve 0.0.0.0:16384 --local-workers 6 --worker-n-envs 16 `
+  --min-workers 6 --max-staleness 0 `
+  --final-export checkpoints\rl2_oracle_planB_lr1e4\export\discard.pt `
+  --resume checkpoints\rl2_oracle_planB_lr1e4\latest.pt
+```
+
+### Points de contrôle et critères
+
+- **upd 300 (eval) / ~330 (sonde v4 + courbe)** — SUCCÈS si : `dirisk`
+  décroît (≤ 0.028 en tendance), `aux` < 0.700, `klSL1−klSL0` ≥ 0.002,
+  sonde [2] accord L1/L0 ≤ 98 %, colonnes hors init, (EVAL-ORACLE −
+  EVAL0) ≥ +0.02.
+- **upd ~350** — ÉCHEC si `dirisk` ≥ 0.030 ET accord ≥ 99 % : la voie
+  end-to-end (colonnes → tronc gelé → tête) est morte même à λ=10 → passer
+  à λ=0 (PPO pur : bank les gains EVAL0, la machinerie oracle ne sert plus)
+  ou plan C ci-dessous.
+- **Dérive à tout moment** — `klSL0` > 0.02 ou EVAL0 < −0.05 : restaurer
+  `--beta-min 0.001` (le frein), garder λ=10. Les strikes/rollback/eval
+  guard-fou existants protègent déjà le deployable.
+
+### Plan C (esquisse — NE PAS implémenter avant échec constaté à ~350)
+
+Si le tronc gelé ne peut pas apprendre « quelles tuiles complètent une main
+tenpai » depuis 4 plans bruts (fonction combinatoire difficile), contourner :
+(1) entraîner une tête de DANGER déployable sur les labels exacts `wt`
+(réutiliser `rl/train_danger_head.py` : features PUBLIQUES → proba de
+deal-in) ; (2) phase γ=1 : injecter le danger EXACT comme canal d'entrée
+supplémentaire ; phase γ=0 : le même canal lu par la tête prédite. Le réseau
+n'a plus qu'à apprendre « fuire les tuiles à danger élevé » (mapping trivial,
+dense), pas le shanten. Le transfert γ=1→γ=0 passe par la tête de danger
+supervisée, pas par les colonnes.
+
+### Ce qui ne changera rien (rappels actualisés)
+
+- Prolonger λ=3 tel quel : annulation prouvée sur 122 updates.
+- Baisser β-min SANS monter λ (tête à +0.47, marges trop minces).
+- Monter λ SANS baisser β-min (tête reste négative jusqu'à λ≈30).
+- Monter `lr_oracle` : Adam normalise ; le budget 3e-4 est déjà 30× le
+  trunk et disculpé par la sonde v4 — seul le MÉLANGE des pertes change la
+  direction des colonnes.
+
+## 5. Bilan au step 600 (v5) — échec B acté ; mesurer la VALEUR de la défense avant tout nouveau chantier
+
+Mesures : courbe `[upd]` 254→601 (348 updates, γ=1.0 constant, β=1e-4
+pendant tout le warmup 700 — le controller n'est jamais entré en jeu),
+sonde v4 sur `planB_lr1e4/latest.pt` (step 600), evals 300→600 (800 parties
+appariées).
+
+### Ce qui est confirmé (critères d'échec du §4ter réunis, et au-delà)
+
+| indicateur | attendu (succès §4ter) | observé 254→601 | verdict |
+|---|---|---|---|
+| `dirisk` | décroît ≤ 0.028 en tendance | **0.0311 plat** (pente −3.0e-6/upd, t=−1.6 ; 400-600 : +2.2e-6, t=+0.5) | ÉCHEC |
+| `aux` | < 0.700 | **0.704 plat** (pente −1.6e-5, t=−1.7) | ÉCHEC |
+| `klSL1−klSL0` | ≥ 0.002 | **0.00044** et en légère DIMINUTION (t=−2.9) | ÉCHEC |
+| colonnes (sonde) | hors init | **std 0.1063 vs init 0.1021 (+4 % = marche aléatoire)**, accord L1/L0 99.88 %, KL(L1‖L0)=0.0002 | ÉCHEC |
+| EVAL-ORACLE − EVAL0 | ≥ +0.02 | **−0.005 en moyenne** (−0.005/−0.008/−0.007/−0.002/−0.036/+0.020/+0.001 sur 7 évals) : l'oracle n'apporte RIEN même en éval | ÉCHEC |
+
+Le seul acquis du run : le PPO seul récupère le SL — EVAL0 −0.034 (300) →
+**+0.049 (600, best_delta)**, dans le bruit (IC95 [−0.011, +0.108]).
+
+### Correction du diagnostic — le bilan [5] était le mauvais outil, pas le frein KL
+
+Le §4ter imputait l'immobilité des colonnes à « l'annulation CE × frein KL ».
+C'était faux, et les chiffres du step 600 le prouvent :
+
+1. **Le frein KL est innocent** : à β=1e-4 (constante sur toute la courbe,
+   warmup 700 non atteint), le frein vaut 5.1e-05 — 7.6× SOUS la poussée CE
+   (3.9e-04 à λ=3, ~1.3e-03 à λ=10) même en comparaison statique.
+2. **La vraie métrique sous Adam est le SNR inter-batch, pas la RMS
+   d'un batch.** Un paramètre ne bouge de façon utile que selon
+   `lr × E[g] / RMS(g)` où E[g] est le gradient MOYEN ACROSS les minibatches.
+   Le bilan [5] compare des RMS calculées sur UN batch : il surévalue la
+   composante « de signe constant » dès que les états se contredisent.
+3. **La dérive mesurée donne le SNR directement** : σ² des colonnes
+   0.1021² → 0.1063² ⇒ déplacement RMS ≈ 0.029 sur ~8 400 pas × lr 3e-4
+   (budget 2.52 si signe constant) ⇒ **|E[g]|/RMS(g) ≈ 0.011**. La
+   composante constante du gradient CE sur les colonnes est ~1 % de son
+   bruit par batch — le bilan statique la surestimait d'un facteur ~100.
+4. **Cause structurelle (défaut §2.1, pas de chemin court)** : « supprimer
+   LA tuile deal-in de l'état i » pousse les 3 072 colonnes dans une
+   direction quasi orthogonale d'un état à l'autre (plans différents,
+   Jacobien du tronc gelé identique) ; seule ~1 % se projette sur une
+   direction régressable (« lire le danger dans les plans ») — et le tronc
+   figé n'a jamais été entraîné à exposer ces directions. La supervision
+   dense fournit les LABELS, pas le CHEMIN.
+
+**Conséquence** : λ=30, lr_oracle ×10, warmup plus long ne changeront rien
+(les « ce qui ne changera rien » du §4ter sont confirmés empiriquement).
+La sonde v5 affiche désormais ce rapport (dérive/budget) dans son verdict.
+
+### Décision — mesurer la VALEUR de la défense parfaite AVANT le plan C (implémenté v5, zéro entraînement)
+
+Avant de construire le plan C, il reste une question sans réponse : **éviter
+les deal-ins exacts améliore-t-il vraiment le rang ?** La sonde [4] donne la
+marge (1.8 % des décisions) mais pas l'impact rang ; EVAL-ORACLE ne répond
+rien (la policy ignore l'oracle). Le v5 ajoute **EVAL-MASK** : en éval γ=1,
+la candidate n'a pas le DROIT de défausser une tuile de deal-in EXACTE
+(labels priv `wt` du simulateur, mêmes critères que la supervision : furiten
+exclus, mains à combos ouvertes ignorées → borne basse de défense) quand une
+tuile sûre légale existe. Le SL de référence n'est JAMAIS masqué. Mêmes
+graines que EVAL-ORACLE → comparaison appariée double (EVAL-MASK −
+EVAL-ORACLE isole l'effet du masque sur la même policy).
+
+EVAL-MASK est la **borne haute** de ce que le plan C pourrait récupérer : le
+plan C apprendra à approcher ce comportement de façon DÉPLOYABLE (tête de
+danger), il ne le dépassera pas.
+
+Implémentation v5 (tests `rl2_oracle.test_oracle` : 17 verts, dont smoke e2e
+sur le vrai simulateur) :
+
+- `rl2/collector.py` : `play(..., dealin_mask=False)` calcule les labels
+  `extract_priv` AVANT chaque décision learner en éval (candidate
+  uniquement) ; `_apply_dealin_mask` soustrait les tuiles deal-in des
+  logits si ≥ 1 tuile sûre légale existe (garde-fou : on ne masque jamais
+  quand il n'y a pas d'alternative) ; compteur `masque=N/D` dans les logs.
+- `rl2/evaluate.py paired_eval(..., dealin_mask=)` ; `rl2/dist.py`
+  (tâches d'éval portent `dealin_mask`) ; `rl2/worker.py` (applique le
+  flag par tâche) → fonctionne en local ET distribué sans changement de
+  procédure.
+- `rl2_oracle/train.py` : `--eval-dealin-mask` ajoute `[EVAL-MASK]` après
+  `[EVAL-ORACLE]` (mêmes graines, rangs SL en cache → coût = parties de la
+  candidate seulement) ; `--eval-only` lance les évals sur un checkpoint
+  puis sort (cache partagé : SL rejoué une seule fois).
+
+### Commande de mesure (PowerShell, sur le checkpoint step 600, ~10-15 min)
+
+```powershell
+python -m mahjong_ai.rl2_oracle.train `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --sl-frozen checkpoints\sl_unified `
+  --grp-checkpoint checkpoints\grp_tonpusen.pt `
+  --output-dir checkpoints\rl2_oracle_planB_lr1e4 `
+  --reward-mode grp --train-blocks 3 `
+  --eval-games 1600 `
+  --serve 0.0.0.0:16384 --local-workers 6 --worker-n-envs 16 `
+  --min-workers 6 --max-staleness 0 `
+  --eval-dealin-mask --eval-only `
+  --resume checkpoints\rl2_oracle_planB_lr1e4\latest.pt
+```
+
+(1600 parties → se ~0.022, résolution ±0.044 à 2σ : suffisant pour les
+seuils ci-dessous. Les lignes `[EVAL-MASK 600]`, `[EVAL-ORACLE 600]`,
+`[EVAL0 600]` sortent avec les mêmes graines — le delta EVAL-MASK −
+EVAL-ORACLE est le chiffre de décision.)
+
+### Arbre de décision après la mesure
+
+- **EVAL-MASK ≥ +0.10** (ou ≥ +0.08 sur les deux deltas vs SL et vs
+  EVAL-ORACLE) : la défense parfaite vaut le coup → **plan C** (spec §4ter
+  inchangée, prête à implémenter) : tête de danger déployable supervisée sur
+  les labels `wt` exacts (réutiliser `rl/train_danger_head.py`), canal
+  danger injecté en entrée (γ=1 : `wt` exact ; γ=0 : prédiction de la tête),
+  PPO n'a plus qu'à apprendre « fuire le danger élevé » (mapping dense) ;
+  les colonnes plans restent en place mais `--lambda-dealin 0`.
+- **|EVAL-MASK| ≤ +0.05** : même la défense PARFAITE ne paie pas → abandon
+  de la voie défensive : `--lambda-dealin 0` (PPO pur), garder `best.pt`
+  (+0.049), arrêter d'investir dans l'oracle.
+- **Entre les deux** : relancer la mesure (1600 → 3200 parties) ; si ça
+  reste < +0.08, appliquer la branche ≤ +0.05 (le plan C ne récupérera
+  qu'une FRACTION de la borne).
+
+Pendant la mesure, STOPPER le run d'entraînement (les workers sont
+occupés) : `latest.pt` est sauvé toutes les 20 updates, `best.pt` contient
++0.049.
+
+### Ce qui ne changera rien (rappels actualisés, §5)
+
+- Relancer la supervision CE sur les colonnes à un λ ou lr supérieur : SNR
+  mesuré ≈ 1 %, la direction n'est pas régressable à travers le tronc gelé.
+- Blâmer le frein KL ou le controller beta : β est resté à 1e-4 toute la
+  phase (warmup 700), le frein est 7.6× sous la CE statique et ~100× sous
+  le bruit effectif.
+- Ré-entraîner plus longtemps la même architecture end-to-end : la dérive
+  des colonnes (0.029) est une marche aléatoire d'Adam, pas un apprentissage
+  inachevé.
+
+## 6. Ce qui ne changera rien (à ne pas refaire)
 
 - Relancer kaiming1/zero plus longtemps à lr 3e-6 : le budget Adam rend le
   mouvement des colonnes physiquement impossible (~0.03/paramètre au max).
@@ -270,3 +519,183 @@ sur `latest.pt`, logs [upd]) :
 - Juger la phase 1 par `validate` 10 000 parties : la sonde ([2], [4], [5])
   tranche en quelques minutes ; le validate complet n'a de sens qu'en fin de
   run.
+
+---
+
+## 7. Résultat de la mesure v5c — GO plan C (borne défense = +0.205)
+
+La mesure de la §5 est passée (relance v5c, 3 évals × 1600 parties, mêmes
+graines, cache SL partagé ; checkpoint resumé à `updates=60` — proxy
+« policy ≈ SL », exactement la question « valeur du masque SUR LE SL ») :
+
+| éval | rank cand | delta | IC95 | identiques | temps |
+|---|---|---|---|---|---|
+| **EVAL-MASK** (masque défense exacte) | 2.295 | **+0.205** | [+0.154, +0.256] | 0.298 | 1168s |
+| EVAL-ORACLE (plans γ=1) | 2.496 | +0.004 | [−0.039, +0.047] | 0.497 | 608s |
+| EVAL0 (déployable γ=0) | 2.498 | +0.003 | [−0.039, +0.044] | 0.549 | 688s |
+
+### Lecture
+
+1. **Chiffre de décision** : EVAL-MASK − EVAL-ORACLE = **+0.201** (même
+   policy, masque on/off, mêmes graines) ; z = 7.9 sur le delta vs SL, et
+   ≥ 5.9 même en comparant les deux évals SANS exploiter l'appariement des
+   graines (SE conservateur 0.034). Les DEUX branches du critère §5 sont
+   réunies : ≥ +0.10 vs SL (+0.205) ET ≥ +0.08 sur les deux deltas
+   (+0.201) → **plan C GO**. Le bas de l'IC95 (+0.154) dépasse déjà le
+   seuil : la décision est définitive, une re-mesure ne peut pas la
+   renverser.
+2. **Ce que vaut la défense parfaite** : `identiques` passe de 0.549
+   (EVAL0 ≈ SL : ~99.1 % des décisions identiques) à 0.298 ≈ (1−0.017)^70 :
+   le masque force **~1.7 % des défausses** et rapporte **+0.205 de rang
+   moyen**. Un levier minuscule en fréquence, majeur en rang — et c'est une
+   BORNE BASSE de la défense parfaite (furiten exclus, tenpais à combos
+   ouverts ignorés) mais la BORNE HAUTE de ce que le plan C pourra
+   récupérer (déployable).
+3. **EVAL-ORACLE ≈ EVAL0** (+0.004 vs +0.003) : énième confirmation que la
+   policy entraînée ignore les plans oracle — écho exact de la sonde v4/v5
+   (accord L1/L0 99.4 %, KL 0.0002). Aucune relance plan B n'est justifiée.
+4. **Proxy step-60** : la mesure a été prise sur le checkpoint à 60 updates
+   (lr 5e-5 stocké), pas sur le run step-600. C'est un proxy VALABLE (policy
+   ≈ SL = la question posée) ; si les checkpoints du run step-600 sont
+   encore là (best.pt à +0.049), une re-mesure affine le record sans changer
+   la décision. (Note console : avec v5c, la ligne EVAL-MASK doit se
+   terminer par `masque=N/D decisions` — si le champ est absent, vérifier
+   que le patch v5c est bien posé ; les trois chiffres sont valides dans
+   tous les cas.)
+
+## 7bis. Plan C implémenté (v6) — le danger comme canal d'entrée
+
+Principe (§4ter/§5) : ne plus demander au réseau de DÉDUIRE le danger des 4
+plans bruts (SNR ~1 %, chemin mort) — lui donner le danger DÉJÀ CALCULÉ
+comme 5e canal d'entrée. La lecture « canal haut → éviter la tuile » est un
+mapping dense et consistant, apprenable par le PPO SEUL à travers le tronc
+figé ; le transfert oracle→déployable passe par la tête de danger supervisée
+(`rl/train_danger_head.py`), pas par les colonnes.
+
+Architecture : policy **284 canaux** = 279 publics + 4 plans + 1 danger :
+
+- canal danger par tuile : **γ=1** → labels `wt` EXACTS (`rl2.priv`,
+  calculés AVANT chaque décision learner, train comme éval) ; **γ<1** →
+  prédiction σ(tête) ; **0<γ<1** → Bernoulli par tuile (exact si tirage<γ) ;
+  γ suit le MÊME calendrier Suphx que les plans (`--oracle-frac`/
+  `--transition-frac`), donc à γ=0 l'éval EVAL0 EST la condition déployable.
+- colonnes plans conservées ; **`--lambda-dealin 0` obligatoire** (la
+  supervision CE est obsolète — train.py refuse la combinaison) ;
+- `--oracle-init kaiming` recommandé (leçon FIX ORACLE TAKEOFF :
+  contribution immédiate que le PG renforce) ; `zero` = départ exact au SL.
+
+Implémentation v6 (`rl2_oracle.test_oracle` : 25 verts, dont smoke e2e train
++ eval-only sur le vrai simulateur) :
+
+- `rl2_oracle/policy.py` : `danger_channel` → `in_channels` 284 ;
+  `_append_danger_block` (zero/kaiming) ; checkpoint flag `danger_channel` ;
+  reprises 283↔284 gérées (283→284 : colonne danger muette ; 284 sans
+  `--danger-head` : refus propre) ; `export_visible` inchangé.
+- `rl2_oracle/collector.py` : `DangerPredictor` (tête chargée sur le tronc
+  SL EXACT `policy.sl_net`, garde-fou arch + `trunk_source`),
+  `compose_oracle_observation(..., wt, pred, danger_channel)`, `_decide`
+  batché ; `rl2/collector.py` : extraction refactorée en hook
+  `_pre_decision_labels`/`_need_danger_labels` (même couture que le masque
+  v5) → `req['_wt']` en train γ>0 ET en éval γ>0.
+- `rl2_oracle/train.py` : `--danger-head` (charge + files/cfg distribués,
+  `rl2/worker.py`), `_deployment_batch` sur `policy.in_channels`, bannière
+  `[plan C]`.
+- `probe_oracle.py` : `--danger-head` → [1] std colonne danger, [3] canal 4,
+  **[2bis]** usage du canal (accord wt-vs-zero = MÉTRIQUE CLE), transfert
+  (accord wt-vs-pred), qualité tête sur-policy (p(deal-in) deal-in vs sures).
+
+### Étapes de lancement (dans l'ordre)
+
+**Étape 1 — dump supervisé sur le champ rl2 (lookahead OFF)** :
+
+```powershell
+py -3.14 -m mahjong_ai.rl.dump_danger_data `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --sl-frozen checkpoints\sl_unified `
+  --out checkpoints\danger_data_rl2 `
+  --games 4000 --chunk-size 32 --seed 777 --no-compute-lookahead
+```
+
+~1.5-2 h GPU (4× plus rapide sans lookahead). POURQUOI un nouveau dump : les
+shards du plan danger d'origine ont été pris AVEC les 80 canaux lookahead
+(conditions de l'ancienne éval), alors que le champ rl2 (et le plan C) tourne
+`compute_lookahead=False` — la tête et le déploiement doivent voir la MÊME
+distribution d'entrées. Ne PAS réutiliser un ancien `checkpoints\danger_data`
+ni re-entraîner dessus : mismatch garanti sur 80 canaux.
+
+**Étape 2 — tête danger sur le tronc sl_unified** :
+
+```powershell
+py -3.14 -m mahjong_ai.rl.train_danger_head `
+  --data checkpoints\danger_data_rl2 `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --out checkpoints\danger_head_unified --epochs 5
+```
+
+PORTE inchangée : AUC ≥ 0.75 ET ≥ plancher unseen + 0.05 (sinon étendre le
+dump `--shard-offset` +4000 parties avant de statuer). La sortie imprime
+aussi swap_ok/faux_swap par Δ. Le chemin du tronc source est enregistré
+(`trunk_source`) et revérifié par `DangerPredictor` au lancement du run.
+
+**Étape 3 — patch + tests** : `git apply plan_c_danger_v6.patch` depuis la
+racine (base = v5b+v5c), puis `python -m mahjong_ai.rl2_oracle.test_oracle`
+(25 verts) et `python -m mahjong_ai.test_rl2`.
+
+**Étape 4 — run plan C (commande complète)** :
+
+```powershell
+python -m mahjong_ai.rl2_oracle.train `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --sl-frozen checkpoints\sl_unified `
+  --grp-checkpoint checkpoints\grp_tonpusen.pt `
+  --output-dir checkpoints\rl2_oracle_planC `
+  --reward-mode grp --train-blocks 3 `
+  --danger-head checkpoints\danger_head_unified\danger_head.pt `
+  --lambda-dealin 0 `
+  --oracle-init kaiming `
+  --lr 1e-4 --lr-oracle 3e-4 `
+  --beta-ref 0.02 --beta-min 0.0001 --beta-max 0.128 --beta-warmup 300 `
+  --kl-target 0.01 --target-kl 0.005 `
+  --oracle-frac 0.35 --transition-frac 0.35 `
+  --total-updates 1200 --eval-every 50 --eval-games 800 `
+  --eval-dealin-mask `
+  --guard-start 150 --guard-delta -0.15 `
+  --serve 0.0.0.0:16384 --local-workers 6 --worker-n-envs 16 `
+  --min-workers 6 --max-staleness 0 `
+  --final-export checkpoints\rl2_oracle_planC\export\discard.pt
+```
+
+Run NEUF (dossier vide). Calendrier γ sur 1200 updates : γ=1 jusqu'à ~420,
+γ=0 à partir de ~840. Chaque flag UNE fois (leçon §4ter).
+
+### Points de contrôle et critères
+
+- **sonde ~upd 100-150** (`python -m mahjong_ai.probe_oracle --checkpoint
+  checkpoints\rl2_oracle_planC\latest.pt --sl-discard
+  checkpoints\sl_unified\discard.pt --danger-head
+  checkpoints\danger_head_unified\danger_head.pt`) : SUCCÈS si [2bis]
+  accord wt-vs-zero ≤ ~97 % et KL(wt‖zero) ≥ 0.01 (le réseau LIT le canal —
+  contrairement aux plans plafonnés à 99.4 %/0.0002) et std colonne danger
+  en croissance ([1]). ÉCHEC si accord ≥ 99 % après ~150 updates → plan
+  C-bis ci-dessous.
+- **[EVAL-ORACLE] (γ=1 : danger exact + plans)** : ≥ +0.05 vers upd ~200.
+  C'est la preuve que le mapping dense fonctionne — le même chiffre restait
+  à −0.005±0.02 sur TOUT le plan B.
+- **[EVAL0] (γ=0 : prédiction tête — DÉPLOYABLE)** : croît pendant l'anneal ;
+  cible ≥ +0.10 (≈ la moitié du plafond +0.205) en fin de run. Le garde-fou
+  strikes/rollback existant protège (guard-start 150).
+- **Échec** : EVAL-ORACLE(γ=1) ≈ 0 à ~250 updates → le réseau refuse même
+  le mapping dense → **plan C-bis** : injecter la tête NON PAS en canal
+  d'apprentissage mais en MASQUE de logits déployable (blend
+  « logit − λ·p » de l'ancienne étape 3, appliqué au champ rl2, λ sweep
+  court sur l'éval appariée) — moins puissant (aucun apprentissage du
+  contexte) mais sans apprentissage du tout.
+
+### Ce qui ne changera rien (rappels actualisés, §7)
+
+- Relancer un plan B (CE sur les colonnes) à λ ou lr quelconques : SNR ~1 %
+  mesuré (§5), la borne du plan B est dépassée par la mesure v5c (+0.205
+  pour 1.8 % des défausses — le signal existe, c'est la VOIE qui manquait).
+- Ré-entraîner la tête sur les ANCIENS shards (lookahead ON) : mismatch
+  train/déploiement garanti sur les 80 canaux.
+- Monter `--lambda-dealin` avec `--danger-head` : refusé par train.py (v6).
