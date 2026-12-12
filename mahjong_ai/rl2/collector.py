@@ -186,6 +186,13 @@ class Collector:
         # [RL3] capture des signaux privilégiés (mains/attentes adverses)
         # sur chaque décision learner, AVANT l'action. Coût ~1 ms/décision.
         self.collect_priv = False
+        # [plan C-bis v6.1] blend décode (score = logit − λ·p_danger sur les
+        # quasi-égalités) : INACTIF dans la base — la base définit le point
+        # d'accroche _apply_danger_blend (no-op) que l'OracleCollector
+        # surcharge quand un blend est armé (set_danger_blend).
+        self._blend_lam = 0.0
+        self._blend_tau = 0.0
+        self._blend_stats = {'decisions': 0, 'swaps': 0}
         # [v5 EVAL-MASK] compteur du masque de défense exacte (éval seule) :
         # decisions = décisions learner évaluées avec labels, applied =
         # décisions où le masque a réellement été soustrait (>= 1 deal-in
@@ -428,6 +435,7 @@ class Collector:
         net = self.policy.net if learner_net == 'policy' else self.policy.ref
         lg = masked_logits(net(x), m, self.policy.temperature)
         lg = self._apply_dealin_mask(lg, reqs, m, learner_net)
+        lg = self._apply_danger_blend(lg, reqs, m, learner_net)
         logp = torch.log_softmax(lg, -1)
         if sample:
             a = torch.multinomial(logp.exp(), 1).squeeze(1)
@@ -443,6 +451,14 @@ class Collector:
                        for i in range(B)]
         return (a.cpu().numpy().astype(np.int64),
                 list(logp.cpu().numpy().astype(np.float32)), dangers)
+
+    def _apply_danger_blend(self, lg, reqs, m, learner_net):
+        """[plan C-bis v6.1] point d'accroche du blend danger au décode.
+        Base : no-op (aucun blend armé). L'OracleCollector surcharge pour
+        reranker les quasi-égalités : score = logit − λ·p_danger sur les
+        tuiles légales à ≤ τ du top-1 (protocole de l'ancien sweep SL,
+        appliqué au champ rl2, ZÉRO apprentissage)."""
+        return lg
 
     def _apply_dealin_mask(self, lg, reqs, m, learner_net):
         """[v5 EVAL-MASK] Soustrait les tuiles de deal-in EXACTES des logits

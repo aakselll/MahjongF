@@ -96,10 +96,19 @@ def weight_report(policy):
     sl_norm = float(w_sl.norm())
     pub_norm = float(w_pub.norm())
     or_norm = float(w_or.norm())
-    # FIX v2 : l'init kaiming est posee sur le bloc tronque (C, n_extra, 3, 1)
-    # donc fan_in = n_extra * prod(dims spatiales) = n_extra * 3
-    fan_in = n_extra * int(np.prod(w.shape[2:]))
-    kaiming_std = 0.25 * (2.0 / fan_in) ** 0.5   # oracle_scale par defaut
+    # [v6.1] FIX attente kaiming : le code d'init réel pose le kaiming PAR
+    # BLOC tronqué, pas sur l'ensemble (C, n_extra, 3, 1) :
+    #   plans  : adapt_in_channels sur (C, 4, 3, 1)   -> fan_in = 4*3 = 12
+    #            -> std attendue 0.25*sqrt(2/12) = 0.1021
+    #   danger : _append_danger_block sur (C, 1, 3, 1) -> fan_in = 1*3 = 3
+    #            -> std attendue 0.25*sqrt(2/3)  = 0.2041
+    # (l'ancienne attente unique fan_in = n_extra*3 donnait ~0.0913 en plan
+    #  C : fausse pour les DEUX blocs — un std « 2.3x l'attente » n'était
+    #  donc PAS la preuve d'une croissance de la colonne danger.)
+    k_hw = int(np.prod(w.shape[2:]))      # 3 : kernel (3, 1)
+    kaiming_std_plans = 0.25 * (2.0 / (ORACLE_DIM * k_hw)) ** 0.5
+    kaiming_std_danger = (0.25 * (2.0 / k_hw) ** 0.5
+                          if w_danger.shape[1] else None)
 
     print('=' * 72)
     print('[1] POIDS')
@@ -115,11 +124,15 @@ def weight_report(policy):
     if w_danger.shape[1]:
         print(f'    std colonne DANGER (plan C)      : '
               f'{float(w_danger.std()):.4f}  '
-              f'(norme {float(w_danger.norm()):.4f} ; '
-              f'std ~0 = le reseau n a JAMAIS lu le canal danger)')
-    print(f'    std colonnes oracle              : {float(w_plans.std()):.4f}  '
-          f'(init kaiming*0.25 attendu ~{kaiming_std:.4f} [fan_in={fan_in}], '
-          f'init zero = 0.0000)')
+              f'(norme {float(w_danger.norm()):.4f} ; init kaiming*0.25 '
+              f'attendu ~{kaiming_std_danger:.4f} [fan_in={k_hw}])')
+        print(f'        lecture : std ~ init = colonne ENCORE A SON DEPART '
+              f'(neutre tot dans le run) ; std ~0 = canal muet (init zero) ; '
+              f'la LECTURE du canal se juge sur [2bis] (accord wt-vs-zero), '
+              f'PAS sur std')
+    print(f'    std colonnes PLANS               : {float(w_plans.std()):.4f}  '
+          f'(init kaiming*0.25 attendu ~{kaiming_std_plans:.4f} '
+          f'[fan_in={ORACLE_DIM * k_hw}], init zero = 0.0000)')
     print(f'    fraction |w_oracle| < 1e-6       : '
           f'{float((w_or.abs() < 1e-6).float().mean()):.3f}')
     drift = policy.weight_drift()
@@ -127,10 +140,13 @@ def weight_report(policy):
           '  (blocs PPO + tete + colonnes oracle)')
     print(f'    params entraînables              : {policy.n_trainable():,}')
     return {'oracle_std': float(w_or.std()), 'oracle_norm': or_norm,
-            'kaiming_std': kaiming_std,
-            'frozen_ok': frozen_max < 1e-6, 'drift': drift,
+            'kaiming_std': kaiming_std_plans,      # back-compat plan B
+            'plans_std': float(w_plans.std()),
+            'plans_kaiming_std': kaiming_std_plans,
             'danger_std': (float(w_danger.std())
-                           if w_danger.shape[1] else None)}
+                           if w_danger.shape[1] else None),
+            'danger_kaiming_std': kaiming_std_danger,
+            'frozen_ok': frozen_max < 1e-6, 'drift': drift}
 
 
 def collect_real_observations(policy, n_games, device, seed,
@@ -704,7 +720,24 @@ def main():
         print("VERDICT : le reseau UTILISE l'oracle "
               f'({100.0 * (1.0 - sens["agree01"]):.1f} % de decisions '
               f'changees, KL={sens["kl10"]:.3f}).')
-    if at_init:
+    if wr.get('danger_std') is not None and wr.get('danger_kaiming_std'):
+        # [v6.1] plan C : verdict PAR BLOC (attentes kaiming différentes).
+        d_std, d_init = wr['danger_std'], wr['danger_kaiming_std']
+        p_std, p_init = wr['plans_std'], wr['plans_kaiming_std']
+        d_at = abs(d_std - d_init) / max(d_init, 1e-12) < 0.05
+        p_at = abs(p_std - p_init) / max(p_init, 1e-12) < 0.05
+        if d_at and p_at:
+            print(f"  colonnes plans & danger A LEUR INITIALISATION "
+                  f"(plans {p_std:.4f} ~ {p_init:.4f} ; danger {d_std:.4f} "
+                  f"~ {d_init:.4f}) : NEUTRE tot dans le run. La lecture du "
+                  f"canal danger se juge sur [2bis] (accord wt-vs-zero "
+                  f"<= ~97 %, KL >= 0.01) et sur EVAL-ORACLE >= +0.05 vers "
+                  f"upd ~200 — PAS sur std.")
+        elif not d_at:
+            print(f"  colonne danger EN MOUVEMENT (std {d_std:.4f} vs init "
+                  f"{d_init:.4f}) : le gradient PPO passe par elle — "
+                  f"comparer aux sondes précédentes pour la tendance.")
+    elif at_init:
         lo = ck.get('lr_oracle_current')
         n_upd = int(ck.get('step') or 0)
         if isinstance(lo, (int, float)) and lo > 0 and n_upd > 0:

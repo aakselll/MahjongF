@@ -36,6 +36,11 @@ def build_parser():
     parser.add_argument('--resume', default=None)
     parser.add_argument('--final-export', default=None,
                         help='fichier discard.pt standard, sans canaux oracle')
+    parser.add_argument(
+        '--final-export-c', default=None,
+        help='[v6.1] artefact plan C DEPLOYABLE (arch 284 intacte, flag '
+             'danger_channel, chemin de la tête enregistré) — complément '
+             'de --final-export (SL pur 279) ; exige --danger-head.')
     parser.add_argument('--device', default='auto')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument(
@@ -116,6 +121,24 @@ def build_parser():
              f"{N_CHANNELS + ORACLE_DIM + 1} canaux ; lambda-dealin "
              "doit valoir 0 (le mapping danger->défausse est appris par "
              "le PPO seul, la supervision CE est obsolète).")
+    parser.add_argument(
+        '--cbis-head', default=None,
+        help='[plan C-bis v6.1] checkpoint danger_head.pt utilisé en '
+             'BLEND DECODE (zéro apprentissage) : rerank des quasi-égalités '
+             'score = logit − λ·p. Policy inchangée (279/283 canaux) — '
+             'pivot si le plan C échoue (EVAL-ORACLE ≈ 0 à ~250 upd). '
+             'Exclusif avec --danger-head ; exige --eval-only et '
+             '--danger-blend.')
+    parser.add_argument(
+        '--danger-blend', default=None,
+        help='[plan C-bis v6.1] valeurs de λ séparées par virgules '
+             '(ex. 1,2,4,8) : un bras EVAL0-CBIS par valeur, mêmes graines '
+             'que EVAL0 (cache SL partagé). Rejeter λ si swaps=0 ou '
+             'delta régressé.')
+    parser.add_argument(
+        '--danger-blend-tau', type=float, default=2.0,
+        help='[plan C-bis v6.1] rayon (en logits post-température) des '
+             'quasi-égalités rerankées ; défaut 2.0 (protocole sweep SL).')
     parser.add_argument('--rollback-sigma', type=float, default=2.0)
     parser.add_argument('--max-strikes', type=int, default=3)
     parser.add_argument('--guard-start', type=int, default=0,
@@ -133,6 +156,24 @@ def build_parser():
                         help='zero preserves the exact SL policy at step 0')
     parser.add_argument('--oracle-init-scale', type=float, default=0.25)
     return add_dist_args(parser)
+
+
+def _parse_blend_lams(raw):
+    """[v6.1] '1,2,4,8' -> [1.0, 2.0, 4.0, 8.0] (tous > 0)."""
+    try:
+        lams = [float(x) for x in str(raw).replace(' ', '').split(',')
+                if x]
+    except ValueError:
+        raise SystemExit(
+            f'--danger-blend invalide : {raw!r} (attendu : nombres '
+            f'séparés par des virgules, ex. 1,2,4,8)')
+    if not lams:
+        raise SystemExit('--danger-blend vide')
+    if any(lam <= 0.0 for lam in lams):
+        raise SystemExit(
+            'les λ du --danger-blend doivent être > 0 '
+            '(λ=0 = bras baseline EVAL0, déjà joué)')
+    return lams
 
 
 def oracle_gamma(update, total_updates, oracle_frac, transition_frac):
@@ -211,9 +252,32 @@ def _train(args, ctx):
     os.makedirs(args.output_dir, exist_ok=True)
 
     danger_arch = args.danger_head is not None
+    cbis_arch = args.cbis_head is not None
+    if cbis_arch and danger_arch:
+        raise SystemExit(
+            '--cbis-head (plan C-bis) et --danger-head (plan C) sont '
+            'exclusifs : avec le canal danger 284 la policy lit DÉJÀ le '
+            'danger — le blend le compterait deux fois.')
+    if cbis_arch:
+        if not args.eval_only:
+            raise SystemExit(
+                '--cbis-head est un blend de DÉCODE zéro apprentissage : '
+                'utiliser --eval-only (aucun entraînement lancé).')
+        if not args.danger_blend:
+            raise SystemExit(
+                '--cbis-head sans --danger-blend : rien à mesurer '
+                '(ex. --danger-blend 1,2,4,8).')
+        args.danger_blend = _parse_blend_lams(args.danger_blend)
     if danger_arch and not os.path.isfile(args.danger_head):
         raise SystemExit(f"checkpoint danger_head introuvable : "
                          f"{args.danger_head}")
+    if cbis_arch and not os.path.isfile(args.cbis_head):
+        raise SystemExit(f"checkpoint cbis_head introuvable : "
+                         f"{args.cbis_head}")
+    if args.final_export_c and not danger_arch:
+        raise SystemExit(
+            '--final-export-c exporte l artefact plan C (284 canaux) : '
+            'passer --danger-head.')
     if danger_arch and args.lambda_dealin > 0:
         raise SystemExit(
             '--danger-head (plan C) et --lambda-dealin>0 (plan B) sont '
@@ -267,6 +331,12 @@ def _train(args, ctx):
         if danger_arch:
             danger_predictor = DangerPredictor(
                 args.danger_head, policy.sl_net, device=device,
+                expected_arch=policy.arch)
+        elif cbis_arch:
+            # [plan C-bis] la tête sert au DÉCODE (blend) ; la policy reste
+            # 279/283 canaux. Même classe, même tronc SL figé.
+            danger_predictor = DangerPredictor(
+                args.cbis_head, policy.sl_net, device=device,
                 expected_arch=policy.arch)
         collector = OracleCollector(
             policy, heads, grp=grp, n_envs=args.n_envs, seed=args.seed,
@@ -348,6 +418,13 @@ def _train(args, ctx):
               f"déployable à gamma=0) — calendrier Suphx partagé avec les "
               f"plans (oracle-frac {args.oracle_frac:g} / transition "
               f"{args.transition_frac:g}) ; lambda-dealin=0", flush=True)
+    if cbis_arch:
+        print(f'[plan C-bis] blend décode armé : score = logit − λ·p_danger '
+              f'sur les quasi-égalités (τ={args.danger_blend_tau:g}) — '
+              f'ZÉRO apprentissage, policy inchangée '
+              f'({policy.in_channels} canaux) ; head={args.cbis_head} ; '
+              f'bras λ=' + ','.join(f'{lam:g}' for lam in args.danger_blend),
+              flush=True)
     if args.lambda_dealin > 0:
         print(f'[plan B] supervision anti deal-in active : '
               f'lambda={args.lambda_dealin:g} beta-warmup={args.beta_warmup} '
@@ -362,12 +439,18 @@ def _train(args, ctx):
         # fois (cache partage).
         seed_base = 20_000_000 + start_step * 1000
         shared_cache = {}
+        base_delta = None                       # [v6.1] delta EVAL0 baseline
         plan = []
-        if args.eval_dealin_mask:
-            plan.append(('EVAL-MASK', dict(oracle_gamma=1.0,
-                                           dealin_mask=True)))
-        plan.append(('EVAL-ORACLE', dict(oracle_gamma=1.0)))
-        plan.append(('EVAL0', dict(oracle_gamma=0.0)))
+        if cbis_arch:
+            # [plan C-bis] sweep focalisé : baseline EVAL0 + un bras par λ,
+            # MÊMES graines -> rangs SL joués une seule fois (cache).
+            plan.append(('EVAL0', dict(oracle_gamma=0.0)))
+        else:
+            if args.eval_dealin_mask:
+                plan.append(('EVAL-MASK', dict(oracle_gamma=1.0,
+                                               dealin_mask=True)))
+            plan.append(('EVAL-ORACLE', dict(oracle_gamma=1.0)))
+            plan.append(('EVAL0', dict(oracle_gamma=0.0)))
         for name, kw in plan:
             t0 = time.perf_counter()
             r = paired_eval(collector, args.eval_games, seed_base=seed_base,
@@ -386,7 +469,41 @@ def _train(args, ctx):
                   f'identiques={ident_s} '
                   f'temps={time.perf_counter() - t0:.1f}s{mask_s}',
                   flush=True)
-        return
+            if name == 'EVAL0':
+                base_delta = d
+        if cbis_arch:
+            # [plan C-bis v6.1] bras blend sur les MÊMES graines que la
+            # baseline EVAL0 (rangs SL déjà en cache -> coût = parties de
+            # la candidate). gain_vs_EVAL0 = le chiffre de décision.
+            if base_delta is None:
+                raise RuntimeError('EVAL0 baseline manquante pour le sweep '
+                                   'C-bis (plan mal construit)')
+            for lam in args.danger_blend:
+                collector.set_danger_blend(lam, args.danger_blend_tau)
+                t0 = time.perf_counter()
+                r = paired_eval(collector, args.eval_games,
+                                seed_base=seed_base, cache=shared_cache,
+                                oracle_gamma=0.0)
+                d, se = r['delta_rank'], r['se']
+                ident_cb = r['identical']
+                ident_cb_s = ('n/a' if ident_cb is None
+                              else f'{ident_cb:.3f}')
+                bs = getattr(collector, '_blend_stats', None)
+                blend_s = ''
+                if bs is not None and bs['decisions']:
+                    pct = 100.0 * bs['swaps'] / max(bs['decisions'], 1)
+                    blend_s = (f" blend={bs['swaps']}/{bs['decisions']}"
+                               f" swaps ({pct:.2f}%)")
+                print(f'[EVAL0-CBIS lam={lam:g} {start_step}] '
+                      f'rank cand={r["rank_cand"]:.3f} '
+                      f'SL={r["rank_sl"]:.3f} delta={d:+.3f}+-{se:.3f} '
+                      f'(IC95 [{d - 1.96 * se:+.3f},{d + 1.96 * se:+.3f}]) '
+                      f'identiques={ident_cb_s} '
+                      f'temps={time.perf_counter() - t0:.1f}s'
+                      f'{blend_s} '
+                      f'gain_vs_EVAL0={d - base_delta:+.3f}', flush=True)
+                collector.set_danger_blend(0.0)
+            return
 
     if start_step == 0:
         save_checkpoint(os.path.join(args.output_dir, 'latest.pt'), 0)
@@ -595,6 +712,21 @@ def _train(args, ctx):
         else:
             print('[oracle] aucun best.pt (aucun gain positif confirmé) : '
                   'pas d’export candidat', flush=True)
+    if args.final_export_c:
+        # [v6.1] artefact plan C déployable (284 intact) : à distinguer de
+        # --final-export (SL pur 279, plans+danger tronqués).
+        best_path = os.path.join(args.output_dir, 'best.pt')
+        if os.path.isfile(best_path):
+            best_state, best_ckpt = _checkpoint_state(best_path, 'cpu')
+            policy.export_plan_c(
+                args.final_export_c, best_state, step=best_ckpt.get('step'),
+                danger_head=os.path.abspath(args.danger_head))
+            print(f'[plan C] export déployable 284 canaux : '
+                  f'{args.final_export_c} (tête : '
+                  f'{os.path.abspath(args.danger_head)})', flush=True)
+        else:
+            print('[oracle] aucun best.pt (aucun gain positif confirmé) : '
+                  'pas d’export plan C', flush=True)
     return policy
 
 

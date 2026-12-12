@@ -699,3 +699,122 @@ Run NEUF (dossier vide). Calendrier γ sur 1200 updates : γ=1 jusqu'à ~420,
 - Ré-entraîner la tête sur les ANCIENS shards (lookahead ON) : mismatch
   train/déploiement garanti sur les 80 canaux.
 - Monter `--lambda-dealin` avec `--danger-head` : refusé par train.py (v6).
+
+## 7ter. v6.1 — lecture de la sonde upd 100, plan C-bis prêt, outillage 284
+
+### Lecture de la sonde `--danger-head` à upd 100 (12 parties réelles, 784 décisions)
+
+1. **CORRECTION D'ABORD** : l'attente kaiming imprimée par la sonde [1] était
+   FAUSSE en v6.0 — elle calculait `fan_in = n_extra*3 = 15` (attente unique
+   ~0.0913) alors que le code d'init pose le kaiming PAR BLOC tronqué :
+   plans `adapt_in_channels` sur (C,4,3,1) → fan_in 12 → **std attendue
+   0.1021** ; danger `_append_danger_block` sur (C,1,3,1) → fan_in 3 →
+   **std attendue 0.2041**. Corrigé dans la sonde v6.1 (attentes par bloc +
+   verdict dédié).
+2. **Relecture de VOTRE sortie upd 100 avec les attentes correctes** :
+   - plans std 0.1020 ≈ init 0.1021 : inchangées (cohérent : elles ne sont
+     toujours pas lues, écho des 99.4 %/0.0002 du plan B) ;
+   - danger std 0.2144 ≈ init 0.2041 (+5 %) : la colonne est **à son
+     départ**, le « 2.3× l'attente » du probe v6.0 n'était PAS une preuve
+     de croissance — c'était le bug d'attente. À upd 100, [1] est NEUTRE
+     (ni succès ni échec) : à lr_oracle 3e-4 et ~1 400 pas, un déplacement
+     perceptible des colonnes n'est pas attendu avant plusieurs centaines
+     d'updates ;
+   - bloc public bit-identique au SL (max|diff|=0) : GEL OK, aucun risque
+     de fuite sur les colonnes visibles ; |w|<1e-6 = 0 : aucune colonne
+     morte ; derive 1.55e-01 : les blocs PPO travaillent normalement.
+3. **Les critères de décision ne changent PAS** (§7bis) : c'est [2bis]
+   (accord wt-vs-zero ≤ ~97 %, KL(wt‖zero) ≥ 0.01) et **EVAL-ORACLE(γ=1)
+   ≥ +0.05 vers upd ~200** qui tranchent — std de colonne n'a jamais été
+   un critère. best_delta=0.016 à upd 100 est normal (la métrique best est
+   EVAL0/déployable ; le run ne mesure le mapping dense qu'à travers
+   EVAL-ORACLE tous les 50 upd).
+4. **Rappel des jalons** : sonde ~upd 150-200 ([2bis] + [1] tendance) ;
+   EVAL-ORACLE ≥ +0.05 à ~upd 200 ; ÉCHEC si EVAL-ORACLE ≈ 0 à ~upd 250
+   → **plan C-bis ci-dessous** (prêt, zéro apprentissage).
+
+### Plan C-bis implémenté (v6.1) — le blend décode, prêt à pivoter
+
+Principe (§7bis) : si le réseau refuse le mapping dense, on n'insiste PAS
+— on injecte la tête danger NON PAS en canal d'apprentissage mais en
+**masque de logits déployable** : `score = logit − λ·p_danger`, appliqué
+UNIQUEMENT aux tuiles légales à ≤ τ du top-1 (quasi-égalités). Hors
+quasi-égalité l'argmax est inchangé : le dommage au niveau de jeu est
+borné par construction, et le plafond reste le masque parfait (+0.205).
+**Zéro apprentissage** : la policy reste ce qu'elle est (SL ou rl2, 279/
+283 canaux) — le pivot ne réentraîne RIEN, un sweep de quelques dizaines
+de minutes suffit.
+
+Implémentation v6.1 :
+
+- `rl2/collector.py` : point d'accroche `_apply_danger_blend` (no-op dans
+  la base, appelé juste après le masque v5) ;
+- `rl2_oracle/collector.py` : `set_danger_blend(λ, τ)` (arme/désarme, reset
+  des stats), prédictions posées sur les obs PUBLIQUES 279 AVANT
+  composition (`req['_blend_p']`), rerank + compteurs
+  `_blend_stats {'decisions','swaps'}` ; no-op sur le SL de référence ;
+- `rl2_oracle/train.py` : `--cbis-head danger_head.pt` (exclusif avec
+  `--danger-head` — avec le canal 284 la policy lit DÉJÀ le danger, le
+  blend le compterait deux fois ; exige `--eval-only` et `--danger-blend`),
+  `--danger-blend 1,2,4,8` (un bras par λ), `--danger-blend-tau 2.0` ;
+  en `--eval-only` le plan devient baseline EVAL0 + un EVAL0-CBIS par λ,
+  MÊMES graines (rangs SL joués une seule fois) ;
+- tests : 25 → **31 verts** (math du blend + stats, bit-identité p=0,
+  portes CLI, export plan C, chargement sniffer 284 + shim tronc,
+  attentes kaiming par bloc).
+
+### Commande du sweep C-bis (PowerShell, ~30-60 min GPU)
+
+Sur le SL de départ (pas de --resume ; la policy = SL exact, colonnes
+oracle muettes) — c'est le pivot par défaut :
+
+```powershell
+python -m mahjong_ai.rl2_oracle.train `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --sl-frozen checkpoints\sl_unified `
+  --output-dir checkpoints\cbis_sweep `
+  --cbis-head checkpoints\danger_head_unified\danger_head.pt `
+  --danger-blend 1,2,4,8 `
+  --eval-games 800 --eval-only
+```
+
+(Bras supplémentaires possibles : `--danger-blend 0.5,1,2,4,8,16` ;
+τ reste 2.0, la valeur du sweep SL d'origine. La baseline EVAL0 est jouée
+automatiquement en tête de sweep sur les mêmes graines.)
+
+Lecture : `gain_vs_EVAL0` est le chiffre de décision. Retenir λ si
+swaps ≥ ~0.5 % des décisions (sinon le blend ne fait rien) ET
+gain_vs_EVAL0 > 0 ; le mieux est attendu entre λ=2 et λ=8 (p ∈ [0,1],
+logits de l'ordre de ±3). Plafond réaliste : une fraction du +0.205 du
+masque parfait — le blend ne voit pas le contexte, il ne rerank que les
+quasi-égalités. Si TOUS les λ régressent : le SNR de la tête à ce seuil
+est insuffisant, rester sur le meilleur checkpoint rl2 sans blend.
+
+### Outillage 284 (v6.1) — sniffer réparé, export déployable
+
+- **sniffer_suphx.py** : un checkpoint plan C (config `in_channels=284` ou
+  largeur 284 de `input_conv.weight`) est chargé tel quel — plus d'erreur
+  « 283 vs 284 » (adapt_in_channels ne connaît que {268,272,279,283}).
+  `run_all_heads` compose le 5e canal : 4 plans à zéro + canal danger =
+  σ(tête(tronc SL(obs 279))), via la variable d'environnement
+  `DANGER_HEAD_PATH` ; sans elle, canal à zéro avec UN avertissement
+  (policy déployée sans défense). Le tronc SL est servi par un shim
+  (`TrunkZeroPad`, rl2_oracle/collector.py) : les 5 colonnes
+  supplémentaires reçoivent des entrées nulles → features EXACTEMENT
+  égales au tronc SL (colonnes publiques figées + BN eval, testé).
+- **--final-export-c** (train.py, exige --danger-head) : artefact plan C
+  DÉPLOYABLE (arch 284 intacte, flag danger_channel, chemin de la tête
+  enregistré, `export='plan_c'`) — le complément de --final-export qui
+  reste un SL pur 279 (plans+danger tronqués). Un checkpoint plan C peut
+  être exporté en les deux formats à la fin du run.
+- **sonde [1] corrigée** (attentes kaiming par bloc + verdict dédié plan C).
+
+### Ce qui ne changera rien (rappels actualisés, §7bis)
+
+- Chercher la « lecture » du canal danger dans le std de colonne : à init
+  kaiming le std PART de 0.2041 — seul le [2bis] et EVAL-ORACLE comptent.
+- Blender par-dessus le canal 284 : refusé par train.py (double comptage
+  du danger).
+- Re-blender l'ANCIEN sweep SL (danger_blend_sweep, lookahead ON) : les
+  conditions de l'éval ont changé ; le sweep C-bis ci-dessus est le
+  protocole à jour (champ rl2, lookahead OFF, obs 279).

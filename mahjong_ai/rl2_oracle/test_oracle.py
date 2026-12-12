@@ -973,6 +973,260 @@ def test_probe_danger_sensitivity_runs():
         assert np.isfinite(ds['kl_wt_zero']) and np.isfinite(ds['kl_wt_pred'])
 
 
+def test_danger_blend_math_stats_and_noops():
+    """[v6.1 plan C-bis] blend décode : math des quasi-égalités, stats,
+    no-op désarmé / ref / sans prédictions."""
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, _ = _make_sl(directory)
+        policy = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                temperature=1.0)
+        collector = OracleCollector(policy, {}, n_envs=2, seed=41,
+                                    reward_mode='score', device='cpu')
+
+        lg = torch.full((3, 34), -5.0)
+        lg[0, 4] = 3.0                       # top1 = tuile 4 DANGEREUSE
+        lg[0, 6] = 2.0                       # quasi-égalité sûre (|Δ| = 1 <= τ)
+        lg[0, 20] = 1.0                      # hors quasi-égalité
+        lg[1, 2] = 1.0
+        lg[2, 9] = 1.0
+        m = torch.ones(3, 34)
+        m[0, 7] = 0.0                        # tuile illégale
+        p = np.zeros((3, 34), dtype=np.float32)
+        p[0, 4] = 1.0                        # p(deal-in) max sur la tuile 0
+        reqs = [{'_blend_p': p[i]} for i in range(3)]
+
+        # sans tête chargée : armer le blend est refusé
+        try:
+            collector.set_danger_blend(4.0, 2.0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('blend armé sans predictor')
+
+        # désarmé : no-op intégral
+        out = collector._apply_danger_blend(lg, reqs, m, 'policy')
+        assert out is lg
+        assert collector._blend_stats == {'decisions': 0, 'swaps': 0}
+
+        # armé : la tuile dangereuse est démotée au profit de la
+        # quasi-égalité sûre ; stats comptées ; illégales jamais choisies
+        collector._blend_lam, collector._blend_tau = 50.0, 2.0
+        collector._blend_stats = {'decisions': 0, 'swaps': 0}
+        try:
+            out = collector._apply_danger_blend(lg.clone(), reqs, m, 'policy')
+            assert lg.argmax(-1)[0] == 4              # la dangereuse gagnait
+            a = out.argmax(-1)
+            assert a[0] == 6                          # -> la sûre
+            assert bool(m[0, a[0]] > 0.5)
+            assert a[1] == 2 and a[2] == 9            # p=0 : inchangé
+            assert collector._blend_stats['decisions'] == 3
+            assert collector._blend_stats['swaps'] >= 1
+        finally:
+            collector._blend_lam, collector._blend_tau = 0.0, 0.0
+
+        # SL de référence : jamais blendé
+        collector._blend_lam, collector._blend_tau = 50.0, 2.0
+        try:
+            out = collector._apply_danger_blend(lg, reqs, m, 'ref')
+            assert out is lg
+        finally:
+            collector._blend_lam, collector._blend_tau = 0.0, 0.0
+
+        # batch sans '_blend_p' : no-op
+        collector._blend_lam, collector._blend_tau = 4.0, 2.0
+        try:
+            out = collector._apply_danger_blend(lg, [{}, {}], m, 'policy')
+            assert out is lg
+        finally:
+            collector._blend_lam, collector._blend_tau = 0.0, 0.0
+
+
+def test_danger_blend_zero_probs_bit_identical_eval():
+    """[v6.1] p_danger = 0 partout -> parties d'éval BIT-IDENTIQUES au
+    hors-blend (contrôle de non-régression du chemin décode)."""
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, _ = _make_sl(directory)
+        head_path = _make_danger_head(directory)
+        policy = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                temperature=1.0)
+        predictor = DangerPredictor(head_path, policy.sl_net, device='cpu')
+        collector = OracleCollector(policy, {}, n_envs=2, seed=43,
+                                    reward_mode='score', device='cpu',
+                                    danger_predictor=predictor)
+        seeds = [11, 12, 13, 14]
+        eps_base = collector.play(4, 1, mode='eval', seeds=seeds)
+
+        class _ZeroProbs:
+            def probs(self, obs):
+                arr = np.asarray(obs)
+                n = arr.shape[0] if arr.ndim == 3 else 1
+                return torch.zeros(n, 34)
+
+        collector.set_danger_blend(4.0, 2.0)
+        collector.danger_predictor = _ZeroProbs()
+        try:
+            eps_blend = collector.play(4, 1, mode='eval', seeds=seeds)
+            armed = dict(collector._blend_stats)
+        finally:
+            collector.danger_predictor = predictor
+            collector.set_danger_blend(0.0)
+        assert armed['decisions'] > 0
+        assert armed['swaps'] == 0                # p=0 -> aucun swap
+        assert ([e['final_rank'] for e in eps_base]
+                == [e['final_rank'] for e in eps_blend])
+        # désarmé : stats remises à zéro
+        assert collector._blend_stats == {'decisions': 0, 'swaps': 0}
+
+
+def test_train_cbis_cli_gates():
+    """[v6.1] portes CLI du plan C-bis et parsing de --danger-blend."""
+    from mahjong_ai.rl2_oracle.train import (
+        _parse_blend_lams, build_parser, train,
+    )
+    assert _parse_blend_lams('1, 2,4') == [1.0, 2.0, 4.0]
+    for bad in ('0', '2,-1', 'abc', ''):
+        try:
+            _parse_blend_lams(bad)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f'--danger-blend {bad!r} accepté')
+
+    def _args(tmp, extra):
+        parser = build_parser()
+        argv = ['--sl-discard', 'x.pt', '--sl-frozen', 'd',
+                '--output-dir', os.path.join(tmp, 'out')] + extra
+        return parser.parse_args(argv)
+
+    cases = [
+        (['--cbis-head', 'h.pt', '--danger-head', 'd.pt',
+          '--danger-blend', '2', '--eval-only'], 'exclusifs'),
+        (['--cbis-head', 'h.pt', '--danger-blend', '2'], 'eval-only'),
+        (['--cbis-head', 'h.pt', '--eval-only'], '--danger-blend'),
+        (['--final-export-c', 'c.pt'], '--danger-head'),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        for extra, needle in cases:
+            try:
+                train(_args(directory, extra))
+            except SystemExit as exc:
+                assert needle in str(exc), (extra, str(exc))
+            else:
+                raise AssertionError(f'porte CLI non appliquée : {extra}')
+
+
+def test_export_plan_c_round_trip():
+    """[v6.1] artefact plan C : arch 284 intacte, flags et tête enregistrés,
+    rechargement direct sans adapt."""
+    from mahjong_ai.agents.suphx_cnn import build_model as _bm
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, _ = _make_sl(directory)
+        policy = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                temperature=1.0, danger_channel=True)
+        path = os.path.join(directory, 'deploy', 'discard_c.pt')
+        policy.export_plan_c(path, step=42,
+                             danger_head=os.path.join(
+                                 'checkpoints', 'danger_head_unified',
+                                 'danger_head.pt'))
+        ck = torch.load(path, map_location='cpu', weights_only=False)
+        assert ck['danger_channel'] is True
+        assert ck['export'] == 'plan_c'
+        assert ck['config']['in_channels'] == DANGER_INPUT_CHANNELS
+        assert ck['step'] == 42
+        assert ck['danger_head'].endswith('danger_head.pt')
+        net = _bm('discard', in_channels=DANGER_INPUT_CHANNELS,
+                  channels=16, n_blocks=4)
+        net.load_state_dict(ck['policy'])
+        assert net.trunk.input_conv.weight.shape[1] == DANGER_INPUT_CHANNELS
+
+
+def test_sniffer_284_load_and_trunk_shim_equivalence():
+    """[v6.1] chemin sniffer : ckpt 284 chargé SANS adapt (l'erreur
+    283-vs-284), composition +5 canaux, et shim tronc == tronc SL."""
+    from mahjong_ai.agents.suphx_cnn import (
+        IN_CHANNELS_ORACLE, build_model as _bm,
+    )
+    from mahjong_ai.rl2_oracle.collector import TrunkZeroPad
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, sl_model = _make_sl(directory)
+        head_path = _make_danger_head(directory)
+        policy = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                temperature=1.0, danger_channel=True)
+
+        # détection sniffer (cfg in_channels OU largeur du poids)
+        state = policy.state_dict()
+        input_weight = state.get('trunk.input_conv.weight')
+        cfg_in = DANGER_INPUT_CHANNELS
+        ck_width = int(input_weight.shape[1])
+        in_channels = IN_CHANNELS_ORACLE
+        if IN_CHANNELS_ORACLE + 1 in (cfg_in, ck_width):
+            in_channels = IN_CHANNELS_ORACLE + 1
+        assert in_channels == DANGER_INPUT_CHANNELS
+        model = _bm('discard', use_oracle=True, channels=16, n_blocks=4,
+                    in_channels=in_channels)
+        my_state = model.state_dict()
+        for key, value in state.items():
+            if key in my_state:
+                assert my_state[key].shape == value.shape, key
+                my_state[key].copy_(value)
+        model.load_state_dict(my_state)
+        model.eval()
+
+        # composition run_all_heads : 279 + 4 plans zéros + 1 canal danger
+        obs = np.random.randn(N_CHANNELS, 34).astype(np.float32)
+        p = DangerPredictor(head_path, policy.sl_net,
+                            device='cpu').probs(obs).cpu().numpy()
+        extra = np.concatenate(
+            [np.zeros((ORACLE_DIM, 34), np.float32),
+             p[0].reshape(1, 34).astype(np.float32)], axis=0)
+        obs284 = np.concatenate([obs, extra], axis=0)
+        with torch.no_grad():
+            logits = model(
+                torch.as_tensor(obs284, dtype=torch.float32).unsqueeze(0))
+        assert torch.isfinite(logits).all()
+
+        # shim : features du tronc 284 (pad 5 zéros) == features du tronc SL
+        torch.manual_seed(0)
+        x = torch.randn(3, N_CHANNELS, 34, 1)
+        with torch.no_grad():
+            f_sl = sl_model.trunk(x)
+            f_pad = TrunkZeroPad(policy.net, ORACLE_DIM + 1).trunk(x)
+        assert torch.allclose(f_sl, f_pad, atol=1e-5)
+        p_sl = DangerPredictor(head_path, policy.sl_net,
+                               device='cpu').probs(x[:, :, :, 0].numpy())
+        p_pad = DangerPredictor(
+            head_path, TrunkZeroPad(policy.net, ORACLE_DIM + 1),
+            device='cpu').probs(x[:, :, :, 0].numpy())
+        assert torch.allclose(p_sl, p_pad, atol=1e-6)
+
+
+def test_probe_kaiming_expectations_per_block():
+    """[v6.1] attentes kaiming PAR BLOC de la sonde [1] : plans fan_in=12
+    (0.1021), danger fan_in=3 (0.2041) — l'ancienne attente unique
+    (fan_in=n_extra*3 ~ 0.0913) était fausse pour les deux blocs."""
+    from mahjong_ai.probe_oracle import weight_report
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, _ = _make_sl(directory)
+        torch.manual_seed(5)
+        policy = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                temperature=1.0, danger_channel=True,
+                                oracle_init='kaiming')
+        wr = weight_report(policy)
+        exp_plans = 0.25 * (2.0 / (ORACLE_DIM * 3)) ** 0.5    # ~0.1021
+        exp_danger = 0.25 * (2.0 / 3) ** 0.5                  # ~0.2041
+        assert abs(wr['plans_kaiming_std'] - exp_plans) < 1e-9
+        assert abs(wr['danger_kaiming_std'] - exp_danger) < 1e-9
+        assert abs(wr['danger_kaiming_std'] - 0.0913) > 0.05
+        assert abs(wr['danger_std'] - exp_danger) < 0.08
+        assert abs(wr['plans_std'] - exp_plans) < 0.03
+        # init zero : std ~0 (canal muet au départ), attente inchangée
+        policy0 = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                 temperature=1.0, danger_channel=True)
+        wr0 = weight_report(policy0)
+        assert wr0['danger_std'] < 1e-6
+        assert wr0['danger_kaiming_std'] == wr['danger_kaiming_std']
+
+
 if __name__ == '__main__':
     torch.set_num_threads(1)
     tests = [
@@ -1001,6 +1255,12 @@ if __name__ == '__main__':
         test_collector_danger_channel_end_to_end,
         test_deployment_batch_accepts_danger_width,
         test_probe_danger_sensitivity_runs,
+        test_danger_blend_math_stats_and_noops,
+        test_danger_blend_zero_probs_bit_identical_eval,
+        test_train_cbis_cli_gates,
+        test_export_plan_c_round_trip,
+        test_sniffer_284_load_and_trunk_shim_equivalence,
+        test_probe_kaiming_expectations_per_block,
     ]
     for test in tests:
         test()
