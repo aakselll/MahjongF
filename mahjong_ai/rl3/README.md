@@ -145,9 +145,17 @@ l'éval appariée et les replays de contrôle entre workers, puis fusionne.
   diffusion des poids (~1-2 % du temps) + la sérialisation des eps
   (~1-2 s/update) — négligeable devant la collecte.
 * Exemple équivalent à une ligne planC à 6 workers :
-  `--collect-workers 6 --n-envs 16` → 96 parties simultanées. La mémoire
-  GPU est multipliée par N (policy + tronc SL + GRP par worker) — la
-  policy est petite, cela reste modeste.
+  `--collect-workers 6 --n-envs 16` → 96 parties simultanées.
+* **Mémoire GPU.** Chaque worker porte sa propre pile (policy + ref SL +
+  GRP + têtes + prober) ET son contexte CUDA (~0.3-0.5 Gio par processus) ;
+  le parent en mode pool ne charge que la policy (pas de collecteur).
+  Le pool affiche au démarrage la VRAM de chaque worker et avertit si elle
+  devient serrée. Si un worker meurt au premier update (« CUDA error: out
+  of memory », « unknown error », « Memory allocation failure ») : réduire
+  `--collect-workers` (4, 3...) ou faire jouer les workers sur CPU avec
+  **`--worker-device cpu`** — le parent garde le GPU pour les updates,
+  l'inférence worker devient plus lente mais le stepping Python domine déjà ;
+  c'est le mode éprouvé des workers rl2 distribués (même drapeau `--device`).
 
 ## 5. Protocole conseillé
 

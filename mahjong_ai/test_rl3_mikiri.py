@@ -321,7 +321,8 @@ def t8_smoke_parallel():
             '--probe-frac', '0.5', '--probe-topk', '2', '--probe-baseline',
             '--seq-weight', '1', '--seq-baseline',
             '--place-profile', 'mikiri_b', '--lr', '1e-5',
-            '--priv-baseline', '--collect-workers', '2']
+            '--priv-baseline', '--collect-workers', '2',
+            '--worker-device', 'cpu']
     args = build_parser().parse_args(argv)
     train(args)
     assert os.path.isfile(os.path.join(out, 'latest.pt'))

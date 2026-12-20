@@ -106,6 +106,13 @@ def build_parser():
                         "PAR worker (total = workers × n-envs) ; l'éval "
                         "appariée et les replays de contrôle sont répartis "
                         "sur les mêmes workers")
+    p.add_argument('--worker-device', default='auto',
+                   help="device d'inférence des workers (auto = même device "
+                        "que le parent). En cas de saturation VRAM (OOM au "
+                        "premier update : CUDA error: out of memory), mettre "
+                        "--worker-device cpu : les workers jouent et "
+                        "infèrent sur CPU, le parent garde le GPU pour les "
+                        "updates")
     return p
 
 
@@ -148,10 +155,14 @@ def train(args):
     return _train(args)
 
 
-def build_stack(args, dev, seed=None):
-    """Pile rl3 complète : policy, têtes, GRP, placement, collecteur R3 et
-    prober — le même câblage pour _train et pour chaque worker du pool
-    parallèle (rl3.parallel, --collect-workers > 1)."""
+def build_stack(args, dev, seed=None, collector=True):
+    """Pile rl3 : policy, têtes, GRP, placement, collecteur R3 et prober —
+    le même câblage pour _train et pour chaque worker du pool parallèle
+    (rl3.parallel, --collect-workers > 1).
+
+    collector=False : policy seule (+ place, objet CPU sans réseau) — pour
+    le parent du pool : les workers portent la pile complète, le parent
+    n'a besoin que de la policy à entraîner (économie de VRAM)."""
     use_aux = args.aux_weight > 0
     use_priv = args.priv_baseline or use_aux
     use_seq = args.seq_weight > 0 or args.seq_baseline
@@ -159,11 +170,14 @@ def build_stack(args, dev, seed=None):
     policy = RLPolicy(args.sl_discard, dev, train_blocks=args.train_blocks,
                       temperature=args.temperature, init_from=args.resume,
                       rep_blocks=args.rep_blocks)
+    place = BotScoring(args.place_profile, args.place_points_per_pt,
+                       args.place_custom)
+    if not collector:
+        return SimpleNamespace(policy=policy, heads=None, grp=None,
+                               place=place, col=None, prober=None)
     heads = load_heads(args.sl_frozen, dev)
     grp = (load_grp(args.grp_checkpoint, dev)
            if args.grp_checkpoint and args.reward_mode == 'grp' else None)
-    place = BotScoring(args.place_profile, args.place_points_per_pt,
-                       args.place_custom)
     col = R3Collector(policy, heads, grp=grp, n_envs=args.n_envs,
                       seed=seed, reward_mode=args.reward_mode,
                       device=dev, place=place,
@@ -209,7 +223,7 @@ def _train(args):
                                priv=use_priv,
                                probe_feat=args.probe_baseline,
                                seq_feat=args.seq_baseline)
-    st = build_stack(args, dev)
+    st = build_stack(args, dev, collector=(args.collect_workers <= 1))
     policy, col, place = st.policy, st.col, st.place
     pool = None
     if args.collect_workers > 1:
@@ -271,7 +285,7 @@ def _train(args):
     strikes = 0
     cache = {}
     print(f"[rl3] dev={dev} params entraînables={policy.n_trainable():,} "
-          f"lr={lr:g} T={args.temperature} reward={col.reward_mode} "
+          f"lr={lr:g} T={args.temperature} reward={args.reward_mode} "
           f"pfsp={args.pfsp_frac:g} ctrl={args.ctrl_frac:g} "
           f"{place.describe() if place.active() else 'place=none'} "
           f"probe={args.probe_frac:g}/top{args.probe_topk}"

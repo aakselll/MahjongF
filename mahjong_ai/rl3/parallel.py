@@ -31,7 +31,9 @@ Choix de conception :
     * les graines de collecte sont déterministes par (update, worker) :
       seed_w = seed_update + w*977.
 """
+import atexit
 import multiprocessing as mp
+import os
 import time
 
 import numpy as np
@@ -41,13 +43,39 @@ from mahjong_ai.training.game_env import RANK_REWARDS
 
 
 def _worker_main(args, conn):
-    """Boucle d'un worker : reconstruit la pile, puis répond aux requêtes."""
-    torch.set_num_threads(1)
+    """Boucle d'un worker : reconstruit la pile, puis répond aux requêtes.
+
+    Device : args.worker_device ('auto' = même que le parent) — mettre 'cpu'
+    quand le GPU sature (chaque processus CUDA coûte son contexte + sa pile).
+    Rapporte au parent : ('ready', (dev, libre, total)) après création du
+    contexte CUDA, puis ('vram', (pile_allouée, libre)) après chargement
+    des modèles — le parent en déduit un avis de saturation."""
     dev = ('cuda' if torch.cuda.is_available() else 'cpu') \
         if args.device == 'auto' else args.device
+    wdev = dev if getattr(args, 'worker_device', 'auto') == 'auto' \
+        else args.worker_device
+    if wdev.startswith('cuda') and not torch.cuda.is_available():
+        raise SystemExit('[rl3-parallel] --worker-device cuda : CUDA '
+                         'indisponible')
+    if wdev.startswith('cuda'):
+        torch.set_num_threads(1)
+    else:
+        # inférence CPU : un peu d'intra-op aide ; sans dépasser 4 fils
+        # par worker pour ne pas étouffer le stepping (GIL) ni les autres
+        ncpu = os.cpu_count() or 8
+        torch.set_num_threads(max(1, min(4, ncpu // max(1, args.collect_workers))))
+    if wdev.startswith('cuda'):
+        free, total = torch.cuda.mem_get_info()
+        conn.send(('ready', (wdev, int(free), int(total))))
+    else:
+        conn.send(('ready', (wdev, None, None)))
     from mahjong_ai.rl3.train import build_stack
-    st = build_stack(args, dev)
-    conn.send(('ready', None))
+    st = build_stack(args, wdev)
+    if wdev.startswith('cuda'):
+        free, _ = torch.cuda.mem_get_info()
+        conn.send(('vram', (int(torch.cuda.memory_allocated()), int(free))))
+    else:
+        conn.send(('vram', None))
     while True:
         try:
             msg, payload = conn.recv()
@@ -113,6 +141,22 @@ def eval_stats(recs):
             'delta_pts': float(-pts.mean()), 'identical': ident}
 
 
+def _print_vram_report(info, vram):
+    """info[w] = (dev, libre, total) après contexte ; vram[w] = (pile Gio
+    allouée, libre) après chargement des modèles (None si CPU). Avertit si
+    la VRAM restante devient dangereusement petite."""
+    rows = [f"w{w}:{info[w][0]}"
+            + (f" pile={vram[w][0] / 2**30:.2f}G"
+               f" libre={vram[w][1] / 2**30:.1f}G" if vram[w] else "")
+            for w in range(len(info))]
+    print(f"[rl3-parallel] VRAM : {'  '.join(rows)}", flush=True)
+    frees = [v[1] for v in vram if v]
+    if frees and min(frees) < 0.8 * 2**30:
+        print("[rl3-parallel] ATTENTION VRAM serrée : risque d'OOM au "
+              "premier update. Réduire --collect-workers, ou lancer les "
+              "workers sur CPU : --worker-device cpu.", flush=True)
+
+
 class ParallelPool:
     """Interface minimale de collecteur pour _train : play (train),
     paired_eval, control_replays, sync (diffusion des poids), probe_stats.
@@ -126,6 +170,8 @@ class ParallelPool:
         self.n_workers = int(n_workers)
         self.reward_mode = args.reward_mode
         self.probe_stats = {'n': 0, 'err': 0, 'skip': 0}
+        self._closed = False
+        atexit.register(self.close)
         ctx = mp.get_context('spawn')
         self.procs, self.conns = [], []
         for _ in range(self.n_workers):
@@ -136,15 +182,40 @@ class ParallelPool:
             child.close()
             self.procs.append(proc)
             self.conns.append(parent)
-        for c in self.conns:
-            msg, _ = c.recv()
+        info = []
+        for w in range(self.n_workers):
+            msg, payload = self._recv_raw(w)
             if msg != 'ready':
-                raise SystemExit('[rl3-parallel] worker non prêt')
+                raise SystemExit(f'[rl3-parallel] worker {w} non prêt')
+            info.append(payload)
+        vram = [self._recv_raw(w)[1] for w in range(self.n_workers)]
+        _print_vram_report(info, vram)
         print(f"[rl3-parallel] {self.n_workers} workers × {args.n_envs} envs"
               f" = {self.n_workers * args.n_envs} parties simultanées",
               flush=True)
 
     # ------------------------------------------------------------------ #
+    def _dead_msg(self, w):
+        alive = sum(1 for p in self.procs if p.is_alive())
+        return (f"[rl3-parallel] le worker {w} est mort "
+                f"({alive}/{self.n_workers} encore vivants). Cause la plus "
+                f"probable : mémoire GPU saturée (OOM) — solutions : "
+                f"réduire --collect-workers, ou lancer les workers sur CPU "
+                f"avec --worker-device cpu.")
+
+    def _recv_raw(self, w):
+        try:
+            return self.conns[w].recv()
+        except EOFError:
+            raise SystemExit(self._dead_msg(w)) from None
+
+    def _recv(self, w, want):
+        msg, payload = self._recv_raw(w)
+        if msg != want:
+            raise SystemExit(
+                f'[rl3-parallel] message inattendu du worker {w} : {msg}')
+        return payload
+
     def sync(self, policy):
         """Diffuse les poids courants de la policy (clones cpu) à tous les
         workers. À appeler avant chaque collecte et avant chaque éval."""
@@ -155,13 +226,6 @@ class ParallelPool:
     def _split(self, n):
         base, r = divmod(int(n), self.n_workers)
         return [base + (1 if w < r else 0) for w in range(self.n_workers)]
-
-    def _recv(self, w, want):
-        msg, payload = self.conns[w].recv()
-        if msg != want:
-            raise SystemExit(
-                f'[rl3-parallel] message inattendu du worker {w} : {msg}')
-        return payload
 
     # ------------------------------------------------------------------ #
     def play(self, n_games, n_learner_seats, mode='train', seed=None):
@@ -237,6 +301,9 @@ class ParallelPool:
         return time.time() - t0
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         for c in self.conns:
             try:
                 c.send(('close', None))
@@ -247,3 +314,4 @@ class ParallelPool:
         for p in self.procs:
             if p.is_alive():
                 p.terminate()
+        atexit.unregister(self.close)
