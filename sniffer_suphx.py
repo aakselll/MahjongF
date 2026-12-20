@@ -1190,7 +1190,7 @@ def load_sl_models():
 
     try:
         from mahjong_ai.agents.suphx_cnn import (
-            build_model, IN_CHANNELS_ORACLE, adapt_in_channels,
+            build_model, IN_CHANNELS_ORACLE, ORACLE_DIM, adapt_in_channels,
         )
 
         models = {}
@@ -1225,12 +1225,27 @@ def load_sl_models():
                 if n_blocks is None:
                     n_blocks = max(block_indices) + 1 if block_indices else 16
 
+                # [plan C v6.1] detection du checkpoint 284 canaux (canal
+                # danger) : config in_channels OU largeur reelle du poids.
+                # 283 (RL oracle) reste le defaut historique ; 268/272/279
+                # passent par adapt_in_channels comme avant.
+                ck_width = (int(input_weight.shape[1])
+                            if input_weight is not None else 0)
+                cfg_in = int(cfg.get('in_channels', 0) or 0)
+                in_channels = IN_CHANNELS_ORACLE
+                if IN_CHANNELS_ORACLE + 1 in (cfg_in, ck_width):
+                    in_channels = IN_CHANNELS_ORACLE + 1
+                    print(f"[sniffer] {head} : checkpoint plan C detecte "
+                          f"({in_channels} canaux = 279 + 4 plans + 1 "
+                          f"danger)", flush=True)
+
                 model = build_model(
                     head,
                     use_oracle=True,
                     channels=channels,
                     n_blocks=int(n_blocks),
                     binary_hidden=int(cfg.get('binary_hidden', 256)),
+                    in_channels=in_channels,
                 )
                 my_state = model.state_dict()
                 for k, v in policy_state.items():
@@ -1309,13 +1324,67 @@ def load_sl_models():
         return None
 
 
+# [fix v6.1b] ORACLE_DIM doit exister au niveau MODULE : run_all_heads et
+# _sniffer_danger_row l'utilisent comme global, mais l'import v6.1 etait
+# local a load_sl_models() -> NameError au premier checkpoint 283/284.
+try:
+    from mahjong_ai.agents.suphx_cnn import ORACLE_DIM
+except Exception:
+    ORACLE_DIM = 4
+
+
+def _sniffer_danger_row(obs):
+    """[plan C v6.1] Canal danger (34,) pour un modele discard 284.
+
+    p = sigmoid(tete danger(tronc SL(obs 279))) via DANGER_HEAD_PATH.
+    Sans DANGER_HEAD_PATH : canal a ZERO (un avertissement unique) — la
+    policy tourne alors sans defense, comme un checkpoint 284 dont le
+    5e canal serait muet. Le predictor est construit une seule fois sur un
+    shim du modele 284 : ses 5 colonnes d'entree supplementaires reoivent
+    des entrees nulles, donc le tronc 284 calcule EXACTEMENT les memes
+    features que le tronc SL (colonnes publiques figees au SL — verifie
+    par la sonde [1] max|diff|=0 — et BatchNorm en mode eval)."""
+    global _danger_predictor, _danger_setup_done
+    if not _danger_setup_done:
+        _danger_setup_done = True
+        path = os.environ.get('DANGER_HEAD_PATH', 'D:\\MahjongF\\checkpoints\\danger_head_unified\\danger_head.pt')
+        if not path:
+            print('[sniffer] checkpoint plan C 284 sans DANGER_HEAD_PATH : '
+                  'canal danger a ZERO (policy deployee sans defense). '
+                  'Exporter DANGER_HEAD_PATH=checkpoints\\danger_head_unified\\danger_head.pt',
+                  flush=True)
+        else:
+            try:
+                from mahjong_ai.rl2_oracle.collector import (
+                    DangerPredictor, TrunkZeroPad,
+                )
+                discard = _sl.get('discard') if _sl else None
+                if discard is None:
+                    raise RuntimeError('modele discard non charge')
+                _danger_predictor = DangerPredictor(
+                    path, TrunkZeroPad(discard, ORACLE_DIM + 1), device='cpu')
+            except Exception as e:
+                print(f'[sniffer] tete danger inutilisable ({path}) : {e}',
+                      flush=True)
+                _danger_predictor = None
+    if _danger_predictor is None:
+        return np.zeros(obs.shape[1], dtype=np.float32)
+    p = _danger_predictor.probs(np.asarray(obs, dtype=np.float32))
+    return p[0].cpu().numpy().astype(np.float32)
+
+
+_danger_predictor = None
+_danger_setup_done = False
+
+
 def run_all_heads(models, obs):
     """Forward 5 tetes.
 
     [FIX] Detecte la taille d'input attendue par chaque modele :
-        - SL standard   : in_channels = N_CHANNELS (pas d'oracle)
-        - RL avec oracle: in_channels = N_CHANNELS + ORACLE_DIM
-    Ajoute les canaux oracle de zeros UNIQUEMENT si le modele les attend.
+        - SL standard      : in_channels = N_CHANNELS (pas d'oracle)
+        - RL avec oracle   : in_channels = N_CHANNELS + ORACLE_DIM (283)
+        - RL plan C [v6.1] : in_channels = 284 -> 4 plans a zero + 1 canal
+          danger compose par la tete (DANGER_HEAD_PATH, sinon zeros)
     """
     results = {}
     with torch.no_grad():
@@ -1334,10 +1403,18 @@ def run_all_heads(models, obs):
             actual_c = obs.shape[0]
             if expected_c == actual_c:
                 obs_input = obs
-            elif expected_c == actual_c + 4:
+            elif expected_c == actual_c + ORACLE_DIM:
                 # Modele avec oracle -> ajoute 4 canaux de zeros
-                oracle_zeros = np.zeros((4, obs.shape[1]), dtype=obs.dtype)
+                oracle_zeros = np.zeros((ORACLE_DIM, obs.shape[1]), dtype=obs.dtype)
                 obs_input = np.concatenate([obs, oracle_zeros], axis=0)
+            elif expected_c == actual_c + ORACLE_DIM + 1:
+                # [plan C v6.1] 284 canaux : 4 plans zeros + canal danger
+                danger_row = _sniffer_danger_row(obs)
+                danger_row = danger_row.reshape(1, obs.shape[1]).astype(obs.dtype)
+                extra = np.concatenate(
+                    [np.zeros((ORACLE_DIM, obs.shape[1]), dtype=obs.dtype),
+                     danger_row], axis=0)
+                obs_input = np.concatenate([obs, extra], axis=0)
             else:
                 raise RuntimeError(
                     f"Channel mismatch {head}: modele attend {expected_c}, "
