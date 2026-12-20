@@ -436,6 +436,7 @@ class Collector:
         lg = masked_logits(net(x), m, self.policy.temperature)
         lg = self._apply_dealin_mask(lg, reqs, m, learner_net)
         lg = self._apply_danger_blend(lg, reqs, m, learner_net)
+        lg = self._apply_danger_mask(lg, reqs, m, learner_net)
         logp = torch.log_softmax(lg, -1)
         if sample:
             a = torch.multinomial(logp.exp(), 1).squeeze(1)
@@ -458,6 +459,14 @@ class Collector:
         reranker les quasi-égalités : score = logit − λ·p_danger sur les
         tuiles légales à ≤ τ du top-1 (protocole de l'ancien sweep SL,
         appliqué au champ rl2, ZÉRO apprentissage)."""
+        return lg
+
+    def _apply_danger_mask(self, lg, reqs, m, learner_net):
+        """[plan D v6.2] point d'accroche du masque dur danger au décode.
+        Base : no-op (aucun masque armé). L'OracleCollector surcharge pour
+        interdire les tuiles dont la prédiction de tête dépasse le seuil
+        quand une tuile légale reste sous le seuil — le EVAL-MASK v5 rendu
+        déployable (prédictions de la tête au lieu de labels exacts)."""
         return lg
 
     def _apply_dealin_mask(self, lg, reqs, m, learner_net):

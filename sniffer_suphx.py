@@ -69,7 +69,7 @@ USE_SL = os.environ.get("SL_ENABLE", "1") == "1"
 USE_LOOKAHEAD = os.environ.get("SL_USE_LOOKAHEAD", "1") == "1"
 
 # [pMCPA] Config via variables d'environnement
-PMCPA_ENABLE = os.environ.get("PMCPA_ENABLE", "1") == "0"
+PMCPA_ENABLE = os.environ.get("PMCPA_ENABLE", "1") == "0²"
 PMCPA_K = int(os.environ.get("PMCPA_K", "100"))
 PMCPA_LR = float(os.environ.get("PMCPA_LR", "1e-4"))
 PMCPA_GRAD_STEPS = int(os.environ.get("PMCPA_GRAD_STEPS", "3"))
@@ -1324,6 +1324,15 @@ def load_sl_models():
         return None
 
 
+# [fix v6.1b] ORACLE_DIM doit exister au niveau MODULE : run_all_heads et
+# _sniffer_danger_row l'utilisent comme global, mais l'import v6.1 etait
+# local a load_sl_models() -> NameError au premier checkpoint 283/284.
+try:
+    from mahjong_ai.agents.suphx_cnn import ORACLE_DIM
+except Exception:
+    ORACLE_DIM = 4
+
+
 def _sniffer_danger_row(obs):
     """[plan C v6.1] Canal danger (34,) pour un modele discard 284.
 
@@ -1338,7 +1347,7 @@ def _sniffer_danger_row(obs):
     global _danger_predictor, _danger_setup_done
     if not _danger_setup_done:
         _danger_setup_done = True
-        path = os.environ.get('DANGER_HEAD_PATH', '')
+        path = os.environ.get('DANGER_HEAD_PATH', 'D:\\MahjongF\\checkpoints\\danger_head_unified\\danger_head.pt')
         if not path:
             print('[sniffer] checkpoint plan C 284 sans DANGER_HEAD_PATH : '
                   'canal danger a ZERO (policy deployee sans defense). '

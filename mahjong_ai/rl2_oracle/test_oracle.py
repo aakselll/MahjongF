@@ -666,6 +666,124 @@ def test_worker_eval_result_carries_mask_stats():
     assert 'mask_stats' not in out2[0]
 
 
+def test_remote_danger_mask_reaches_worker_tasks():
+    """[v6.2b] plan D : le θ posé côté learner part dans les tâches d'éval
+    candidate ; il ne fuit JAMAIS sur les bras ref (SL jamais masqué)."""
+
+    class HubStub:
+        task_games = 4
+        workers = {0: {'n_envs': 1}}
+
+        def n_workers(self):
+            return 1
+
+        def run_tasks(self, tasks):
+            self.tasks = tasks
+            return [[] for _ in tasks]
+
+    remote = RemoteCollector(HubStub())
+    remote.set_danger_mask(0.6)
+    remote.play(4, mode='eval', learner_net='policy',
+                seeds=[1, 2, 3, 4], seats=[0, 1, 2, 3])
+    assert remote.hub.tasks[0]['danger_mask'] == 0.6
+    remote.play(4, mode='eval', learner_net='ref',
+                seeds=[1, 2, 3, 4], seats=[0, 1, 2, 3])
+    assert remote.hub.tasks[0]['danger_mask'] == 0.0   # SL jamais masqué
+    remote.set_danger_mask(0.0)
+    remote.play(4, mode='eval', learner_net='policy',
+                seeds=[1, 2, 3, 4], seats=[0, 1, 2, 3])
+    assert remote.hub.tasks[0]['danger_mask'] == 0.0   # désarmé
+    try:
+        remote.set_danger_mask(1.2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('invalid remote danger theta was accepted')
+
+
+def test_worker_runtime_applies_danger_mask_per_task():
+    """[v6.2b] le worker pose le θ par tâche sur son OracleCollector et
+    remonte les compteurs du masque plan D au 1er épisode ; un collector
+    sans set_danger_mask (run rl2 non-oracle) ne doit pas lever."""
+
+    class CollectorStub:
+        def __init__(self):
+            self.mask_theta = None
+            self._dmask_stats = {'decisions': 9, 'applied': 4}
+
+        def set_eval_oracle_gamma(self, gamma):
+            pass
+
+        def set_danger_mask(self, theta):
+            self.mask_theta = theta
+
+        def play(self, *args, **kwargs):
+            return [{'game_id': 0, 'seed': 1, 'learners': [0],
+                     'final_rank': [1, 2, 3, 4],
+                     'final_scores': [1, 2, 3, 4],
+                     'n_rounds': 1, 'outcomes': {}}]
+
+    class PlainStub:
+        def set_eval_oracle_gamma(self, gamma):
+            pass
+
+        def play(self, *args, **kwargs):
+            return []
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.col = CollectorStub()
+    out = runtime.run({'kind': 'eval', 'seeds': [1], 'seats': [0],
+                       'learner_net': 'policy', 'oracle_gamma': 0.0,
+                       'danger_mask': 0.5})
+    assert runtime.col.mask_theta == 0.5
+    assert out[0]['dmask_stats'] == {'decisions': 9, 'applied': 4}
+    # θ=0 (tâche ref ou bras non armé) : posé mais rien remonté
+    out2 = runtime.run({'kind': 'eval', 'seeds': [1], 'seats': [0],
+                        'learner_net': 'ref', 'oracle_gamma': 0.0,
+                        'danger_mask': 0.0})
+    assert runtime.col.mask_theta == 0.0
+    assert 'dmask_stats' not in out2[0]
+    # collector de base (sans support plan D) : la tâche passe quand même
+    runtime2 = Runtime.__new__(Runtime)
+    runtime2.col = PlainStub()
+    runtime2.run({'kind': 'eval', 'seeds': [1], 'seats': [0],
+                  'learner_net': 'policy', 'oracle_gamma': 0.0,
+                  'danger_mask': 0.5})
+
+
+def test_remote_collector_aggregates_dmask_stats():
+    """[v6.2b] les compteurs plan D remontés par les workers sont agrégés
+    dans RemoteCollector._dmask_stats -> masque=N/D affiché même distribué."""
+
+    class HubStub:
+        task_games = 4
+        workers = {0: {'n_envs': 1}}
+
+        def n_workers(self):
+            return 1
+
+        def run_tasks(self, tasks):
+            out = []
+            for t in tasks:
+                for _seed in t['seeds']:
+                    out.append({'final_rank': [1] * 4, 'learners': [0],
+                                'final_scores': [1] * 4,
+                                'dmask_stats': {'decisions': 10,
+                                                'applied': 2}})
+            return [out]
+
+    remote = RemoteCollector(HubStub())
+    assert remote._dmask_stats is None
+    remote.set_danger_mask(0.6)
+    remote.play(4, mode='eval', learner_net='policy',
+                seeds=[1, 2, 3, 4], seats=[0, 1, 2, 3])
+    assert remote._dmask_stats == {'decisions': 40, 'applied': 8}
+    remote.set_danger_mask(0.0)
+    remote.play(4, mode='eval', learner_net='policy',
+                seeds=[1, 2, 3, 4], seats=[0, 1, 2, 3])
+    assert remote._dmask_stats is None     # θ=0 : pas de stats plan D
+
+
 def test_dealin_mask_eval_play_runs_on_real_env():
     """Smoke e2e : 2 parties d'éval réelles avec masque — labels calculés,
     pas de crash, compteur alimenté ; le replay du SL ne compte rien."""
@@ -1115,6 +1233,154 @@ def test_train_cbis_cli_gates():
                 raise AssertionError(f'porte CLI non appliquée : {extra}')
 
 
+# ------------------------------------------------------------------ #
+# [plan D v6.2] masque dur décode par prédictions de la tête
+# ------------------------------------------------------------------ #
+class _FixedProbs:
+    """Prédicteur factice : renvoie une ligne (34,) fixe pour tout lot."""
+
+    def __init__(self, probs):
+        self.row = np.asarray(probs, dtype=np.float32)
+
+    def probs(self, obs):
+        arr = np.asarray(obs)
+        n = arr.shape[0] if arr.ndim == 3 else 1
+        return torch.as_tensor(np.broadcast_to(self.row, (n, 34)).copy())
+
+
+def _dmask_request(legal_tiles):
+    """Requête learner pour _decide : masque légal seul (le p_tête vient
+    du prédicteur factice branché sur le collector)."""
+    mask = np.zeros(34, dtype=np.float32)
+    mask[list(legal_tiles)] = 1.0
+    return {
+        'obs': np.zeros((N_CHANNELS, 34), dtype=np.float32),
+        'oracle': np.zeros((ORACLE_DIM, 34), dtype=np.float32),
+        'mask': mask, 'seat': 0,
+    }
+
+
+def test_danger_mask_forces_safe_discard_from_head_preds():
+    """[plan D] p_tête > seuil interdite si une légale reste sous le
+    seuil ; garde-fou : toutes légales au-dessus -> inchangé ; la référence
+    n'est jamais masquée."""
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, _ = _make_sl(directory)
+        policy = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                temperature=1.0)
+        collector = OracleCollector(
+            policy, {}, n_envs=1, seed=5, reward_mode='score', device='cpu')
+        collector.set_eval_oracle_gamma(0.0)
+
+        p_row = np.full(34, 0.1, dtype=np.float32)
+        p_row[0] = p_row[5] = 0.9          # 0 et 5 risquées, le reste sûr
+        collector.danger_predictor = _FixedProbs(p_row)
+        collector.set_danger_mask(0.6)
+
+        # 1) légales {0,5,33} : 0 et 5 interdites -> action forcée sur 33
+        req = _dmask_request([0, 5, 33])
+        acts, _, _ = collector._decide(
+            'learner', [req], sample=False, learner_net='policy',
+            sample_opp=False, collect=False)
+        assert int(acts[0]) == 33
+        assert collector._dmask_stats == {'decisions': 1, 'applied': 1}
+
+        # 2) toutes les légales dépassent le seuil -> garde-fou : inchangé
+        req2 = _dmask_request([0, 5])
+        acts2, _, _ = collector._decide(
+            'learner', [req2], sample=False, learner_net='policy',
+            sample_opp=False, collect=False)
+        x = torch.as_tensor(req2['obs']).unsqueeze(0).float()
+        m = torch.as_tensor(req2['mask']).unsqueeze(0).float()
+        with torch.no_grad():
+            plain = masked_logits(policy.net(x), m, 1.0).argmax(-1).item()
+        assert int(acts2[0]) == plain
+        assert collector._dmask_stats['applied'] == 1     # pas incrémenté
+
+        # 3) le SL de référence n'est JAMAIS masqué
+        req3 = _dmask_request([0, 5, 33])
+        acts3, _, _ = collector._decide(
+            'learner', [req3], sample=False, learner_net='ref',
+            sample_opp=False, collect=False)
+        with torch.no_grad():
+            ref_top = masked_logits(
+                policy.ref(x), m, 1.0).argmax(-1).item()
+        assert int(acts3[0]) == ref_top
+        assert collector._dmask_stats['decisions'] == 2   # req3 ignoré
+
+
+def test_danger_mask_zero_probs_bit_identical_eval():
+    """[v6.2] p_tête = 0 partout -> parties d'éval BIT-IDENTIQUES au
+    hors-masque (contrôle de non-régression du chemin décode)."""
+    with tempfile.TemporaryDirectory() as directory:
+        sl_path, _ = _make_sl(directory)
+        head_path = _make_danger_head(directory)
+        policy = OracleRLPolicy(sl_path, device='cpu', train_blocks=1,
+                                temperature=1.0)
+        predictor = DangerPredictor(head_path, policy.sl_net, device='cpu')
+        collector = OracleCollector(policy, {}, n_envs=2, seed=44,
+                                    reward_mode='score', device='cpu',
+                                    danger_predictor=predictor)
+        seeds = [21, 22, 23, 24]
+        eps_base = collector.play(4, 1, mode='eval', seeds=seeds)
+
+        class _ZeroProbs:
+            def probs(self, obs):
+                arr = np.asarray(obs)
+                n = arr.shape[0] if arr.ndim == 3 else 1
+                return torch.zeros(n, 34)
+
+        collector.set_danger_mask(0.5)
+        collector.danger_predictor = _ZeroProbs()
+        try:
+            eps_mask = collector.play(4, 1, mode='eval', seeds=seeds)
+            armed = dict(collector._dmask_stats)
+        finally:
+            collector.danger_predictor = predictor
+            collector.set_danger_mask(0.0)
+        assert armed['decisions'] > 0
+        assert armed['applied'] == 0               # p=0 -> rien interdit
+        assert ([e['final_rank'] for e in eps_base]
+                == [e['final_rank'] for e in eps_mask])
+        assert collector._dmask_stats == {'decisions': 0, 'applied': 0}
+
+
+def test_train_dmask_cli_gates():
+    """[v6.2] portes CLI du plan D et parsing de --danger-mask."""
+    from mahjong_ai.rl2_oracle.train import (
+        _parse_mask_thetas, build_parser, train,
+    )
+    assert _parse_mask_thetas('0.5, 0.6,0.7') == [0.5, 0.6, 0.7]
+    for bad in ('0', '1', '1.2', '-0.1', 'abc', ''):
+        try:
+            _parse_mask_thetas(bad)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f'--danger-mask {bad!r} accepté')
+
+    def _args(tmp, extra):
+        parser = build_parser()
+        argv = ['--sl-discard', 'x.pt', '--sl-frozen', 'd',
+                '--output-dir', os.path.join(tmp, 'out')] + extra
+        return parser.parse_args(argv)
+
+    cases = [
+        (['--danger-mask', '0.6', '--cbis-head', 'h.pt', '--danger-blend',
+          '2', '--eval-only'], 'exclusifs'),
+        (['--danger-mask', '0.6', '--danger-head', 'd.pt'], 'eval-only'),
+        (['--danger-mask', '0.6', '--eval-only'], '--danger-head'),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        for extra, needle in cases:
+            try:
+                train(_args(directory, extra))
+            except SystemExit as exc:
+                assert needle in str(exc), (extra, str(exc))
+            else:
+                raise AssertionError(f'porte CLI non appliquée : {extra}')
+
+
 def test_export_plan_c_round_trip():
     """[v6.1] artefact plan C : arch 284 intacte, flags et tête enregistrés,
     rechargement direct sans adapt."""
@@ -1258,6 +1524,12 @@ if __name__ == '__main__':
         test_danger_blend_math_stats_and_noops,
         test_danger_blend_zero_probs_bit_identical_eval,
         test_train_cbis_cli_gates,
+        test_danger_mask_forces_safe_discard_from_head_preds,
+        test_danger_mask_zero_probs_bit_identical_eval,
+        test_train_dmask_cli_gates,
+        test_remote_danger_mask_reaches_worker_tasks,
+        test_worker_runtime_applies_danger_mask_per_task,
+        test_remote_collector_aggregates_dmask_stats,
         test_export_plan_c_round_trip,
         test_sniffer_284_load_and_trunk_shim_equivalence,
         test_probe_kaiming_expectations_per_block,

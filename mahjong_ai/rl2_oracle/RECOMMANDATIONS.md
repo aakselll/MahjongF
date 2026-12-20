@@ -818,3 +818,78 @@ est insuffisant, rester sur le meilleur checkpoint rl2 sans blend.
 - Re-blender l'ANCIEN sweep SL (danger_blend_sweep, lookahead ON) : les
   conditions de l'éval ont changé ; le sweep C-bis ci-dessus est le
   protocole à jour (champ rl2, lookahead OFF, obs 279).
+
+## 8. plan D (v6.2 + v6.2b) — masque dur décode par la tête, ZÉRO apprentissage
+
+### Principe
+
+Verdict plan C : mécanisme bloqué côté transfert tête→canal déployable
+(EVAL0 ≈ +0.05, EVAL-ORACLE − EVAL0 = +0.100±0.039 : le tronc SAIT lire les
+labels exacts, c'est le canal déployable qui ne porte rien). Plan D : ne pas
+apprendre du tout — calquer EVAL-MASK au DÉCODE avec les PRÉDICTIONS de la
+tête : tuiles p_tête > θ interdites quand une tuile légale reste sous θ.
+Policy inchangée, un seuil θ à balayer (plafond exact-labels mesuré :
++0.288 vs EVAL0 sur planC/best).
+
+Implémentation v6.2 : `rl2/collector.py` hook `_apply_danger_mask` (no-op
+base), `rl2_oracle/collector.py` `set_danger_mask(θ)` + `_dmask_stats
+{'decisions','applied'}` (prédictions sur obs publiques 279 AVANT
+composition, garde-fou EVAL-MASK conservé, no-op sur le SL de référence),
+`train.py --danger-mask θ1,θ2,...` (exige --eval-only + --danger-head,
+exclusif avec --cbis-head ; un bras EVAL0-DMASK par θ, mêmes graines que
+EVAL0, cache SL partagé).
+
+### v6.2b — sweep distribué (--serve)
+
+Le θ est un état du collector : sans plomberie, les bras DMASK seraient des
+no-op silencieux en --serve (le worker joue sur SON collector). v6.2b
+reproduit le chemin v5c du dealin_mask : `RemoteCollector.set_danger_mask(θ)`
+→ champ `danger_mask` dans chaque tâche d'éval candidate (les tâches ref le
+portent à 0 : SL jamais masqué) → `worker.py` pose `set_danger_mask(θ)` par
+tâche et remonte `_dmask_stats` au 1er épisode → `trim_episode` le
+laisse passer → `RemoteCollector` agrège dans `_dmask_stats` → la ligne
+`[EVAL0-DMASK ...]` affiche `masque=N/D` même distribué. Tests : 34 verts.
+
+### Commande du sweep (PowerShell, sur planC/best = step 950, ~20-40 min)
+
+STOPPER tout run d'entraînement d'abord (workers occupés, port 16384).
+Jeu de flags complet du run (leçon §4ter) ; --eval-only sort après les évals
+(patch fix_eval_only_return) ; --eval-games 1600 (se 0.022) :
+
+```powershell
+python -m mahjong_ai.rl2_oracle.train `
+  --sl-discard checkpoints\sl_unified\discard.pt `
+  --sl-frozen checkpoints\sl_unified `
+  --grp-checkpoint checkpoints\grp_tonpusen.pt `
+  --output-dir checkpoints\planD_sweep `
+  --reward-mode grp --train-blocks 3 `
+  --danger-head checkpoints\danger_head_unified\danger_head.pt `
+  --lambda-dealin 0 `
+  --oracle-init kaiming `
+  --lr 1e-4 --lr-oracle 3e-4 `
+  --beta-ref 0.02 --beta-min 0.0001 --beta-max 0.128 --beta-warmup 300 `
+  --kl-target 0.01 --target-kl 0.005 `
+  --oracle-frac 0.35 --transition-frac 0.35 `
+  --total-updates 1200 --eval-every 50 `
+  --eval-games 1600 --eval-dealin-mask `
+  --guard-start 150 --guard-delta -0.15 `
+  --serve 0.0.0.0:16384 --local-workers 6 --worker-n-envs 16 `
+  --min-workers 6 --max-staleness 0 `
+  --danger-mask 0.3,0.4,0.5,0.6,0.7 `
+  --eval-only `
+  --resume checkpoints\rl2_oracle_planC\best.pt
+```
+
+### Lecture (lignes [EVAL0-DMASK seuil=θ 950])
+
+- `gain_vs_EVAL0` = chiffre de décision (mêmes graines que la baseline) ;
+  retenir θ si gain > 0 avec IC95 excluant 0 ET `masque=applied/decisions`
+  ≥ ~0.3 % (sinon le masque ne fait rien).
+- Références sur les mêmes graines : `[EVAL-MASK]` (plafond exact-labels,
+  son gain_vs_EVAL0... à lire via delta vs EVAL0) et `[EVAL0]` ; la part du
+  plafond récupérée = gain(θ) / gain(EVAL-MASK).
+- `masque=0/N` sur TOUS les θ → tête trop peu confiante à ce seuil :
+  re-balayer plus bas (`--danger-mask 0.15,0.2,0.25,0.3`).
+- θ bas avec applied > ~10 % ET gain négatif → faux positifs de la tête
+  coûteux : le SNR de la tête ne soutient pas le masque dur → rester sur
+  le meilleur EVAL0 sans masque (voie défensive close).

@@ -139,6 +139,14 @@ def build_parser():
         '--danger-blend-tau', type=float, default=2.0,
         help='[plan C-bis v6.1] rayon (en logits post-température) des '
              'quasi-égalités rerankées ; défaut 2.0 (protocole sweep SL).')
+    parser.add_argument(
+        '--danger-mask', default=None,
+        help='[plan D v6.2] seuils θ séparés par virgules (ex. '
+             '0.5,0.6,0.7,0.8) : un bras EVAL0-DMASK par valeur, mêmes '
+             'graines que EVAL0 (cache SL partagé). Au décode, les tuiles '
+             'avec p_tête > θ sont interdites quand une tuile légale reste '
+             'sous θ (EVAL-MASK v5 rendu déployable). Zéro apprentissage : '
+             'exige --eval-only et --danger-head.')
     parser.add_argument('--rollback-sigma', type=float, default=2.0)
     parser.add_argument('--max-strikes', type=int, default=3)
     parser.add_argument('--guard-start', type=int, default=0,
@@ -174,6 +182,24 @@ def _parse_blend_lams(raw):
             'les λ du --danger-blend doivent être > 0 '
             '(λ=0 = bras baseline EVAL0, déjà joué)')
     return lams
+
+
+def _parse_mask_thetas(raw):
+    """[v6.2] '0.5,0.6,0.7,0.8' -> [0.5, ...] (tous dans (0, 1))."""
+    try:
+        thetas = [float(x) for x in str(raw).replace(' ', '').split(',')
+                  if x]
+    except ValueError:
+        raise SystemExit(
+            f'--danger-mask invalide : {raw!r} (attendu : seuils séparés '
+            f'par des virgules, ex. 0.5,0.6,0.7,0.8)')
+    if not thetas:
+        raise SystemExit('--danger-mask vide')
+    if any(not 0.0 < theta < 1.0 for theta in thetas):
+        raise SystemExit(
+            'les seuils du --danger-mask doivent être dans (0, 1) '
+            '(θ=0 et θ>=1 ne rien interdire)')
+    return thetas
 
 
 def oracle_gamma(update, total_updates, oracle_frac, transition_frac):
@@ -268,6 +294,23 @@ def _train(args, ctx):
                 '--cbis-head sans --danger-blend : rien à mesurer '
                 '(ex. --danger-blend 1,2,4,8).')
         args.danger_blend = _parse_blend_lams(args.danger_blend)
+    if args.danger_mask:
+        # [plan D v6.2] mêmes portes que le blend C-bis (exclusifs,
+        # eval-only, tête chargée) — parsing inclus.
+        if cbis_arch:
+            raise SystemExit(
+                '--danger-mask (plan D) et --cbis-head (plan C-bis) sont '
+                'exclusifs : rerank de quasi-égalités et masque dur sont '
+                'deux interventions de décode différentes.')
+        if not args.eval_only:
+            raise SystemExit(
+                '--danger-mask est un masque de DÉCODE zéro apprentissage '
+                ': utiliser --eval-only.')
+        if not danger_arch:
+            raise SystemExit(
+                '--danger-mask exige --danger-head : les prédictions '
+                'viennent de la tête chargée sur le tronc SL figé.')
+        args.danger_mask = _parse_mask_thetas(args.danger_mask)
     if danger_arch and not os.path.isfile(args.danger_head):
         raise SystemExit(f"checkpoint danger_head introuvable : "
                          f"{args.danger_head}")
@@ -425,6 +468,12 @@ def _train(args, ctx):
               f'({policy.in_channels} canaux) ; head={args.cbis_head} ; '
               f'bras λ=' + ','.join(f'{lam:g}' for lam in args.danger_blend),
               flush=True)
+    if args.danger_mask:
+        print(f'[plan D] masque dur décode armé : tuiles avec p_tête > θ '
+              f'interdites quand une tuile légale reste sous θ — ZÉRO '
+              f'apprentissage, policy inchangée '
+              f'({policy.in_channels} canaux) ; bras θ='
+              + ','.join(f'{t:g}' for t in args.danger_mask), flush=True)
     if args.lambda_dealin > 0:
         print(f'[plan B] supervision anti deal-in active : '
               f'lambda={args.lambda_dealin:g} beta-warmup={args.beta_warmup} '
@@ -503,7 +552,37 @@ def _train(args, ctx):
                       f'{blend_s} '
                       f'gain_vs_EVAL0={d - base_delta:+.3f}', flush=True)
                 collector.set_danger_blend(0.0)
-            return
+        if args.danger_mask:
+            # [plan D v6.2] bras masque dur sur les MÊMES graines que la
+            # baseline EVAL0 (rangs SL déjà en cache -> coût = parties de
+            # la candidate). gain_vs_EVAL0 = le chiffre de décision.
+            if base_delta is None:
+                raise RuntimeError('EVAL0 baseline manquante pour le sweep '
+                                   'danger-mask (plan mal construit)')
+            for theta in args.danger_mask:
+                t0 = time.perf_counter()
+                collector.set_danger_mask(theta)
+                r = paired_eval(collector, args.eval_games,
+                                seed_base=seed_base, cache=shared_cache,
+                                oracle_gamma=0.0)
+                d, se = r['delta_rank'], r['se']
+                ident = r['identical']
+                ident_s = 'n/a' if ident is None else f'{ident:.3f}'
+                ms = getattr(collector, '_dmask_stats', None)
+                dmask_s = ''
+                if ms is not None:
+                    dmask_s = (f" masque={ms['applied']}"
+                               f"/{ms['decisions']} decisions")
+                print(f'[EVAL0-DMASK seuil={theta:g} {start_step}] '
+                      f'rank cand={r["rank_cand"]:.3f} '
+                      f'SL={r["rank_sl"]:.3f} delta={d:+.3f}+-{se:.3f} '
+                      f'(IC95 [{d - 1.96 * se:+.3f},{d + 1.96 * se:+.3f}]) '
+                      f'identiques={ident_s} '
+                      f'temps={time.perf_counter() - t0:.1f}s'
+                      f'{dmask_s} '
+                      f'gain_vs_EVAL0={d - base_delta:+.3f}', flush=True)
+                collector.set_danger_mask(0.0)
+        return
 
     if start_step == 0:
         save_checkpoint(os.path.join(args.output_dir, 'latest.pt'), 0)
