@@ -293,29 +293,3 @@ class OracleRLPolicy:
             'config': {**self.arch, 'in_channels': N_CHANNELS},
             'rl2_oracle_step': step,
         }, path)
-
-    def export_plan_c(self, path, state=None, step=None, danger_head=None):
-        """[v6.1] Artefact plan C DÉPLOYABLE : arch 284 intacte (4 plans +
-        canal danger), flag danger_channel et chemin de la tête enregistrés.
-
-        Contrairement à export_visible (SL pur 279, plans+danger tronqués),
-        rien n'est retiré : à l'exécution, le 5e canal est composé à γ=0 par
-        la tête danger sur le tronc SL (sniffer 284 : DANGER_HEAD_PATH ; le
-        chemin stocké ici est la référence). Chargeable par tout lecteur qui
-        respecte ck['config']['in_channels'] (sniffer v6.1, agents)."""
-        final_state = {key: value.detach().cpu().clone()
-                       for key, value in (state or self.state_dict()).items()}
-        checkpoint = {
-            'policy': final_state,
-            'model_state_dict': dict(final_state),
-            'head_type': 'discard',
-            'config': {**self.arch, 'in_channels': self.in_channels},
-            'oracle_rl2': True,
-            'oracle_channels': ORACLE_DIM,
-            'danger_channel': self.danger_channel,
-            'danger_head': danger_head,
-            'step': int(step) if step is not None else None,
-            'export': 'plan_c',
-        }
-        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-        torch.save(checkpoint, path)

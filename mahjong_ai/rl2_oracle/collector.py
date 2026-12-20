@@ -7,13 +7,6 @@ danger par tuile
     gamma<1   : prédiction de la tête danger supervisée (deployable)
     0<gamma<1 : mélange Bernoulli par tuile (exact ou prédit), comme les
                 plans ; gamma suit le MEME calendrier Suphx que les plans.
-
-[plan C-bis v6.1] blend DECODE (zéro apprentissage) : set_danger_blend(λ, τ)
-arme un rerank des quasi-égalités au moment du choix — score = logit −
-λ·p_danger sur les tuiles légales à ≤ τ du top-1. La policy reste ce qu'elle
-est (SL ou rl2 279/283 canaux) ; le blend n'agit qu'en éval/déploiement
-(learner_net='policy', argmax). Mêmes statistiques que le masque v5 :
-_blend_stats {'decisions', 'swaps'}.
 """
 import os
 
@@ -40,27 +33,6 @@ class _DangerHead(nn.Module):
     def forward(self, x):                        # (B, C, 34, 1)
         return self.conv2(self.relu(self.conv1(x)))\
                  .squeeze(-1).squeeze(1)         # (B, 34)
-
-
-class TrunkZeroPad(torch.nn.Module):
-    """Adapte l'API DangerPredictor (tronc SL 279 canaux) à un tronc PLUS
-    LARGE (plan C : 284 = 279 + 4 plans + 1 danger).
-
-    Le tronc large reçoit les 279 canaux publics SUIVIS de `extra_channels`
-    canaux NULS : les colonnes d'input_conv correspondantes multiplient des
-    entrées nulles, donc les features produites sont EXACTEMENT celles du
-    tronc SL (colonnes publiques figées au SL — sonde [1] max|diff|=0 — et
-    BatchNorm en mode eval). C'est ce qui permet de servir la tête danger
-    depuis le modèle 284 sans garder une copie du SL (sniffer v6.1)."""
-
-    def __init__(self, net, extra_channels):
-        super().__init__()
-        self.net = net
-        self.extra = int(extra_channels)
-
-    def trunk(self, x):                       # (B, C_in, 34, 1)
-        pad = x.new_zeros(x.shape[0], self.extra, x.shape[2], x.shape[3])
-        return self.net.trunk(torch.cat([x, pad], dim=1))
 
 
 class DangerPredictor:
@@ -180,25 +152,6 @@ class OracleCollector(Collector):
         self.opp_net = policy.sl_net
         # [plan C] tête danger (DangerPredictor) : canal d'entrée danger.
         self.danger_predictor = danger_predictor
-        # [plan C-bis] blend décode (voir set_danger_blend) ; _blend_lam/
-        # _blend_tau/_blend_stats existent déjà dans la base (no-op).
-
-    def set_danger_blend(self, lam, tau=2.0):
-        """[plan C-bis v6.1] Arme le blend décode : score = logit − λ·p sur
-        les tuiles légales à ≤ τ du top-1 des logits (post-température).
-        lam = 0 désarme. Zéro apprentissage : à n'armer qu'en éval --eval-only
-        et au déploiement, JAMAIS pendant la collecte d'entraînement (elle
-        resterait on-policy pour la policy non-blendée)."""
-        lam, tau = float(lam), float(tau)
-        if lam < 0.0 or tau < 0.0:
-            raise ValueError(f'lam/tau must be >= 0, got {lam}/{tau}')
-        if lam > 0.0 and tau <= 0.0:
-            raise ValueError('tau doit être > 0 quand lam > 0')
-        if lam > 0.0 and self.danger_predictor is None:
-            raise ValueError('blend danger demandé sans tête chargée '
-                             '(danger_predictor=None)')
-        self._blend_lam, self._blend_tau = lam, tau
-        self._blend_stats = {'decisions': 0, 'swaps': 0}
 
     def set_oracle_gamma(self, gamma):
         gamma = float(gamma)
@@ -229,15 +182,9 @@ class OracleCollector(Collector):
         if key == 'learner':
             gamma = self.oracle_gamma if collect else self.eval_oracle_gamma
             danger = self._danger_arch()
-            blend_on = (self._blend_lam > 0.0 and self._blend_tau > 0.0
-                        and self.danger_predictor is not None)
             preds = None
-            # Les prédictions partent des observations PUBLIQUES (279),
-            # AVANT composition du canal danger — c'est la fonction sur
-            # laquelle la tête a été entraînée (canal plan C) ET la fonction
-            # du blend C-bis.
-            if (danger and self.danger_predictor is not None
-                    and gamma < 1.0) or blend_on:
+            if danger and self.danger_predictor is not None \
+                    and gamma < 1.0:
                 preds = self.danger_predictor.probs(
                     np.stack([np.asarray(r['obs'], dtype=np.float32)
                               for r in reqs])).cpu().numpy()
@@ -251,38 +198,5 @@ class OracleCollector(Collector):
                     wt=request.get('_wt') if gamma > 0.0 else None,
                     pred=(preds[i] if preds is not None else None),
                     danger_channel=danger)
-                if blend_on:
-                    request['_blend_p'] = preds[i]
         return super()._decide(
             key, reqs, sample, learner_net, sample_opp, collect=collect)
-
-    def _apply_danger_blend(self, lg, reqs, m, learner_net):
-        """[plan C-bis v6.1] Rerank des quasi-égalités par la tête danger.
-
-        score = logit − λ·p_danger, appliqué UNIQUEMENT aux tuiles légales
-        à ≤ τ du top-1 des logits (post-masque, post-température). Hors
-        quasi-égalité l'argmax est inchangé : le dommage au niveau de jeu
-        est borné par construction (a* reste toujours dans le set).
-        No-op sur le SL de référence (learner_net='ref') et hors blend armé.
-        Les p viennent de req['_blend_p'] (posées dans _decide sur les obs
-        publiques AVANT composition — la fonction d'entraînement de la
-        tête). Compteurs : _blend_stats {'decisions', 'swaps'}.
-        """
-        if learner_net != 'policy' or self._blend_lam <= 0.0:
-            return lg
-        have = [r.get('_blend_p') is not None for r in reqs]
-        if not any(have):
-            return lg
-        p = np.stack([
-            np.zeros(34, dtype=np.float32) if r.get('_blend_p') is None
-            else np.asarray(r['_blend_p'], dtype=np.float32).reshape(34)
-            for r in reqs])
-        p_t = torch.as_tensor(p, device=lg.device)
-        top1 = lg.max(-1, keepdim=True).values
-        a_star = lg.argmax(-1)
-        near = (lg > top1 - self._blend_tau) & (m > 0.5)
-        score = (lg - self._blend_lam * p_t).masked_fill(~near, -1e9)
-        a = score.argmax(-1)
-        self._blend_stats['decisions'] += int(sum(have))
-        self._blend_stats['swaps'] += int((a != a_star).sum().item())
-        return score
