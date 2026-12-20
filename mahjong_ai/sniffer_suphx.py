@@ -58,6 +58,16 @@ except Exception:
     get_autoplayer = None
     _ap_find_offer = None
 
+# [MIAI] moteur Miai/Mikiri en complement (import protege : le sniffer
+# fonctionne meme sans le bundle miai_engine/).
+try:
+    from mahjong_ai.sniffer_miai import (
+        MIAI_ENABLE, miai_warmup, miai_on_frame, miai_render,
+    )
+except Exception:
+    MIAI_ENABLE = False
+    miai_warmup = miai_on_frame = miai_render = None
+
 N_TILES = 34
 HAND_SIZE = 13
 INITIAL_WALL_SIZE = 70
@@ -2427,6 +2437,10 @@ def decide(state, flow=None):
     show_all_heads(state, head_probs, phase, inference_tag=adapted_tag)
     print(f"  (inference {adapted_tag} : {(t1-t0)*1000:.1f} ms)", flush=True)
 
+    # [MIAI] options Mikiri (Miai Mahjong) si MIAI_ENABLE=1
+    if miai_render is not None:
+        miai_render(state, phase)
+
     # [AUTOPLAY] injection de l'action dans le client Mahjong Soul
     if (auto_action is not None and flow is not None
             and get_autoplayer is not None):
@@ -2517,6 +2531,10 @@ class SnifferAddon:
             _say(f"pMCPA : {'ON' if PMCPA_ENABLE else 'OFF'}")
             load_sl_models()
 
+        # [MIAI] charge le moteur Mikiri des le demarrage si MIAI_ENABLE=1
+        if MIAI_ENABLE and miai_warmup is not None:
+            miai_warmup(_say)
+
         # [AUTOPLAY] initialise l'auto-play (affiche les bannieres)
         if get_autoplayer is not None:
             get_autoplayer((CHOW_LOWER, CHOW_MID, CHOW_UPPER), tile_to_34)
@@ -2549,6 +2567,13 @@ class SnifferAddon:
 
         if method is None or action_name is None or not data:
             return
+
+        # [MIAI] traduction + feed MJAI AVANT la mise a jour de l'etat
+        if miai_on_frame is not None:
+            try:
+                miai_on_frame(action_name, data, _state)
+            except Exception as e:
+                _say(f"[MIAI] on_frame : {e}")
 
         try:
             _state.handle(method, data, action_name)
