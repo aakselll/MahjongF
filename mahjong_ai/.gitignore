@@ -1,7 +1,7 @@
 @"
 *.pth
 *.zip
-
+*.patch
 
 # Python
 __pycache__/
