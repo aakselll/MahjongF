@@ -14,13 +14,6 @@ arme un rerank des quasi-égalités au moment du choix — score = logit −
 est (SL ou rl2 279/283 canaux) ; le blend n'agit qu'en éval/déploiement
 (learner_net='policy', argmax). Mêmes statistiques que le masque v5 :
 _blend_stats {'decisions', 'swaps'}.
-
-[plan D v6.2] masque DUR décode (zéro apprentissage) : set_danger_mask(θ)
-arme l'interdiction des tuiles dont la prédiction de tête dépasse le seuil
-quand une tuile légale reste sous le seuil — le EVAL-MASK v5 (+0.205/+0.288
-à labels exacts) rendu DÉPLOYABLE. Prédictions servies comme pour le blend
-(obs publiques AVANT composition) ; stats _dmask_stats {'decisions',
-'applied'}, même sémantique que _mask_stats v5.
 """
 import os
 
@@ -187,10 +180,6 @@ class OracleCollector(Collector):
         self.opp_net = policy.sl_net
         # [plan C] tête danger (DangerPredictor) : canal d'entrée danger.
         self.danger_predictor = danger_predictor
-        # [plan D v6.2] masque dur décode (voir set_danger_mask) ;
-        # _mask_theta/_dmask_stats : même sémantique que le masque v5.
-        self._mask_theta = 0.0
-        self._dmask_stats = {'decisions': 0, 'applied': 0}
         # [plan C-bis] blend décode (voir set_danger_blend) ; _blend_lam/
         # _blend_tau/_blend_stats existent déjà dans la base (no-op).
 
@@ -210,22 +199,6 @@ class OracleCollector(Collector):
                              '(danger_predictor=None)')
         self._blend_lam, self._blend_tau = lam, tau
         self._blend_stats = {'decisions': 0, 'swaps': 0}
-
-    def set_danger_mask(self, theta):
-        """[plan D v6.2] Arme le masque dur décode : interdit les
-        défausses dont la prédiction de tête dépasse le seuil quand au
-        moins une tuile légale reste sous le seuil. theta = 0 désarme.
-        Zéro apprentissage : à n'armer qu'en éval --eval-only et au
-        déploiement, JAMAIS pendant la collecte d'entraînement (elle
-        resterait on-policy pour la policy non masquée)."""
-        theta = float(theta)
-        if not 0.0 <= theta <= 1.0:
-            raise ValueError(f'theta doit être dans [0, 1], got {theta}')
-        if theta > 0.0 and self.danger_predictor is None:
-            raise ValueError('masque danger demandé sans tête chargée '
-                             '(danger_predictor=None)')
-        self._mask_theta = theta
-        self._dmask_stats = {'decisions': 0, 'applied': 0}
 
     def set_oracle_gamma(self, gamma):
         gamma = float(gamma)
@@ -258,14 +231,13 @@ class OracleCollector(Collector):
             danger = self._danger_arch()
             blend_on = (self._blend_lam > 0.0 and self._blend_tau > 0.0
                         and self.danger_predictor is not None)
-            mask_on = self._mask_theta > 0.0
             preds = None
             # Les prédictions partent des observations PUBLIQUES (279),
             # AVANT composition du canal danger — c'est la fonction sur
-            # laquelle la tête a été entraînée (canal plan C), la fonction
-            # du blend C-bis ET celle du masque dur plan D.
+            # laquelle la tête a été entraînée (canal plan C) ET la fonction
+            # du blend C-bis.
             if (danger and self.danger_predictor is not None
-                    and gamma < 1.0) or blend_on or mask_on:
+                    and gamma < 1.0) or blend_on:
                 preds = self.danger_predictor.probs(
                     np.stack([np.asarray(r['obs'], dtype=np.float32)
                               for r in reqs])).cpu().numpy()
@@ -281,8 +253,6 @@ class OracleCollector(Collector):
                     danger_channel=danger)
                 if blend_on:
                     request['_blend_p'] = preds[i]
-                if mask_on:
-                    request['_dmask_p'] = preds[i]
         return super()._decide(
             key, reqs, sample, learner_net, sample_opp, collect=collect)
 
@@ -316,33 +286,3 @@ class OracleCollector(Collector):
         self._blend_stats['decisions'] += int(sum(have))
         self._blend_stats['swaps'] += int((a != a_star).sum().item())
         return score
-    def _apply_danger_mask(self, lg, reqs, m, learner_net):
-        """[plan D v6.2] Masque dur décode par prédiction de tête :
-        interdit les tuiles dont p_tête dépasse le seuil quand une tuile
-        légale reste sous le seuil (garde-fou du masque v5 : on peut
-        toujours défausser quelque chose). Le EVAL-MASK v5 (+0.288 vs
-        EVAL0 sur planC/best à labels exacts) rendu DÉPLOYABLE — mêmes
-        garde-fous, labels priv -> p_tête. No-op sur le SL de référence
-        (learner_net='ref') et hors seuil armé. Les p viennent de
-        req['_dmask_p'] (posées dans _decide sur les obs publiques AVANT
-        composition — la fonction d'entraînement de la tête). Compteurs :
-        _dmask_stats {'decisions', 'applied'} (même sémantique que
-        _mask_stats v5)."""
-        if learner_net != 'policy' or self._mask_theta <= 0.0:
-            return lg
-        have = [r.get('_dmask_p') is not None for r in reqs]
-        if not any(have):
-            return lg
-        p = np.stack([
-            np.zeros(34, dtype=np.float32) if r.get('_dmask_p') is None
-            else np.asarray(r['_dmask_p'], dtype=np.float32).reshape(34)
-            for r in reqs])
-        p_t = torch.as_tensor(p, device=lg.device)
-        risk = (p_t > self._mask_theta) & (m > 0.5)
-        apply = (risk.any(-1) & ((m > 0.5) & ~risk).any(-1)
-                 & torch.as_tensor(have, device=lg.device))
-        self._dmask_stats['decisions'] += int(sum(have))
-        self._dmask_stats['applied'] += int(apply.sum())
-        if bool(apply.any()):
-            lg = lg.masked_fill(risk & apply[:, None], -1e9)
-        return lg

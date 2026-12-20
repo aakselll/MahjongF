@@ -117,11 +117,6 @@ class Runtime:
             return eps
         if hasattr(self.col, 'set_eval_oracle_gamma'):
             self.col.set_eval_oracle_gamma(task.get('oracle_gamma', 0.0))
-        # [v6.2b] plan D : θ du masque dur décode posé PAR TÂCHE sur l'
-        # OracleCollector du worker (0 = désarmé) — chaque tâche d'éval
-        # porte sa valeur, pas d'état résiduel entre tâches.
-        if hasattr(self.col, 'set_danger_mask'):
-            self.col.set_danger_mask(float(task.get('danger_mask', 0.0)))
         eps = self.col.play(n, mode='eval', learner_net=task['learner_net'],
                             seeds=task['seeds'], seats=task['seats'],
                             dealin_mask=bool(task.get('dealin_mask', False)))
@@ -135,14 +130,6 @@ class Runtime:
                 trimmed[0]['mask_stats'] = {
                     'decisions': int(ms['decisions']),
                     'applied': int(ms['applied'])}
-        # [v6.2b] compteurs du masque plan D (tâches danger_mask > 0) :
-        # même chemin de remontée que le masque v5.
-        if task.get('danger_mask', 0.0) and trimmed:
-            ds = getattr(self.col, '_dmask_stats', None)
-            if ds is not None:
-                trimmed[0]['dmask_stats'] = {
-                    'decisions': int(ds['decisions']),
-                    'applied': int(ds['applied'])}
         return trimmed
 
 

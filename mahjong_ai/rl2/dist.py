@@ -99,8 +99,6 @@ def trim_episode(e, keep_rounds=False):
         out['round_rewards'] = e.get('round_rewards', {})
     if 'mask_stats' in e:            # [v5c] compteurs du masque (1er épisode)
         out['mask_stats'] = e['mask_stats']
-    if 'dmask_stats' in e:           # [v6.2b] compteurs du masque plan D
-        out['dmask_stats'] = e['dmask_stats']
     return out
 
 
@@ -476,8 +474,6 @@ class RemoteCollector:
         self.oracle_gamma = 1.0
         self.eval_oracle_gamma = 0.0
         self._mask_stats = None     # [v5c] stats du masque agrégées des workers
-        self.danger_mask = 0.0      # [v6.2b] plan D : θ du masque dur décode
-        self._dmask_stats = None    # [v6.2b] stats plan D agrégées des workers
 
     def set_oracle_gamma(self, gamma):
         gamma = float(gamma)
@@ -491,17 +487,6 @@ class RemoteCollector:
         if not 0.0 <= gamma <= 1.0:
             raise ValueError(f'gamma must be in [0, 1], got {gamma}')
         self.eval_oracle_gamma = gamma
-
-    def set_danger_mask(self, theta):
-        """[v6.2b] plan D : arme le masque dur décode pour les prochaines
-        tâches d'éval candidate distribuées — le θ part dans chaque tâche
-        (champ 'danger_mask') et le worker le pose sur SON OracleCollector
-        (set_danger_mask par tâche ; 0 = désarmé, pas d'état résiduel).
-        Zéro apprentissage : n'armer qu'en --eval-only."""
-        theta = float(theta)
-        if not 0.0 <= theta <= 1.0:
-            raise ValueError(f'theta must be in [0, 1], got {theta}')
-        self.danger_mask = theta
 
     def sync(self, policy):
         """À appeler après chaque update / rollback. Le 1er appel = poids
@@ -536,18 +521,13 @@ class RemoteCollector:
         cap = hub.task_games or max(
             [w['n_envs'] for w in hub.workers.values()] or [8]) * 2
         size = max(4, min(cap, int(np.ceil(n / (2 * nw)))))
-        # [v6.2b] plan D : θ posé dans les tâches candidate UNIQUEMENT —
-        # la référence SL n'est jamais masquée (cf. _apply_danger_mask) et
-        # ses compteurs ne doivent pas polluer l'agrégation du bras.
-        armed = float(self.danger_mask) if learner_net == 'policy' else 0.0
         tasks = [{'learner_net': learner_net,
                   'seeds': [int(s) for s in seeds[i:i + size]],
                   'seats': [int(np.atleast_1d(s)[0]) if np.ndim(s) == 0 else
                             [int(x) for x in s] for s in seats[i:i + size]],
                   'oracle_gamma': self.eval_oracle_gamma,
                   'keep_rounds': bool(keep_rounds),
-                  'dealin_mask': bool(dealin_mask),
-                  'danger_mask': armed}
+                  'dealin_mask': bool(dealin_mask)}
                  for i in range(0, n, size)]
         results = hub.run_tasks(tasks)
         eps = [e for r in results for e in r]
@@ -560,17 +540,6 @@ class RemoteCollector:
                 stats['decisions'] += int(s['decisions'])
                 stats['applied'] += int(s['applied'])
         self._mask_stats = stats if dealin_mask else None
-        # [v6.2b] compteurs du masque plan D remontés par les workers ->
-        # train.py affiche masque=N/D pour les bras EVAL0-DMASK même en
-        # mode distribué (uniquement bras candidate : les tâches ref
-        # portent danger_mask=0, le worker ne remonte alors rien).
-        dstats = {'decisions': 0, 'applied': 0}
-        for e in eps:
-            s = e.pop('dmask_stats', None)
-            if s:
-                dstats['decisions'] += int(s['decisions'])
-                dstats['applied'] += int(s['applied'])
-        self._dmask_stats = dstats if armed else None
         for gid, e in enumerate(eps):
             e['game_id'] = gid
         return eps
