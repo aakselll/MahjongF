@@ -335,6 +335,56 @@ def t8_smoke_parallel():
           "+ fusion sonde) : latest.pt relu, format SL 279c  OK")
 
 
+def t9_smoke_resume():
+    print("\n== T9 : reprise --resume (état rl3 complet) ==")
+    import io
+    import contextlib
+    import shutil
+    from mahjong_ai.rl3.train import build_parser, train
+    out = os.path.join(D, 'rl3_out_t9')
+    shutil.rmtree(out, ignore_errors=True)
+    base = ['--sl-discard', os.path.join(D, 'discard.pt'),
+            '--sl-frozen', D, '--grp-checkpoint', os.path.join(D, 'grp.pt'),
+            '--output-dir', out, '--device', 'cpu',
+            '--n-envs', '2', '--games-per-update', '3',
+            '--eval-every', '100', '--eval-games', '4',
+            '--save-every', '3', '--train-blocks', '1',
+            '--minibatch', '256', '--seed', '1',
+            '--probe-frac', '0.5', '--probe-topk', '2', '--probe-baseline',
+            '--seq-weight', '1', '--seq-baseline',
+            '--place-profile', 'mikiri_b', '--lr', '1e-5']
+    # run A : 3 updates -> latest.pt porte l'état rl3 complet
+    with contextlib.redirect_stdout(io.StringIO()) as b1:
+        train(build_parser().parse_args(base + ['--total-updates', '3']))
+    o1 = b1.getvalue()
+    assert '[upd    3]' in o1
+    ck = torch.load(os.path.join(out, 'latest.pt'), map_location='cpu',
+                    weights_only=False)
+    st = ck['rl3_state']
+    assert st['upd'] == 3 and len(ck['rl3_opt']['state']) > 0
+    assert 'rl3_side' in ck and 'rl3_opt_side' in ck
+    # run B : reprise -> upd 4 et 5 (pas de redémarrage à 1), états restaurés
+    with contextlib.redirect_stdout(io.StringIO()) as b2:
+        train(build_parser().parse_args(
+            base + ['--total-updates', '5',
+                    '--resume', os.path.join(out, 'latest.pt')]))
+    o2 = b2.getvalue()
+    assert f"[rl3] reprise : upd 3 -> 5, beta={st['beta']:g}" in o2
+    assert 'Adam, side' in o2
+    assert '[upd    4]' in o2 and '[upd    5]' in o2
+    for k in (1, 2, 3):
+        assert f'[upd    {k}]' not in o2, f"update {k} rejouée après reprise"
+    # run C : checkpoint SL brut -> poids seuls, upd repart à 1
+    with contextlib.redirect_stdout(io.StringIO()) as b3:
+        train(build_parser().parse_args(
+            base + ['--total-updates', '1',
+                    '--resume', os.path.join(D, 'discard.pt')]))
+    o3 = b3.getvalue()
+    assert 'sans état rl3' in o3 and '[upd    1]' in o3
+    print("    reprise upd 3 -> 5 (beta/lr/Adam/side continus, upd non "
+          "rejouées), SL brut -> poids seuls  OK")
+
+
 if __name__ == '__main__':
     make_ckpts()
     t1_placement()
@@ -345,4 +395,5 @@ if __name__ == '__main__':
     t6_off_equals_rl2()
     t7_smoke_train()
     t8_smoke_parallel()
+    t9_smoke_resume()
     print("\nTOUT OK")

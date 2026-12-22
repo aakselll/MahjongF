@@ -44,6 +44,14 @@ environnements — n-envs devient PAR worker (total = N × n-envs). Le parent
 diffuse les poids à chaque update, découpe parties/éval/ctrl entre workers
 et fusionne. La collecte est bit à bit celle du mode série (un worker = un
 Collector complet) ; la sonde se parallélise avec le reste.
+
+Reprise (--resume ck) : depuis un latest.pt/best.pt produit par rl3, l'état
+d'entraînement complet est restauré (poids, états Adam, beta, lr, kl-target,
+réseau séquentiel, compteur d'updates, garde-fous) et la boucle reprend à
+upd N+1 — --total-updates reste le numéro d'update final ABSOLU (le
+reprendre tel quel pour continuer le même planning d'évals/sauvegardes).
+Un checkpoint SL brut (sans clé rl3_state) ne reprend que les poids, upd
+repart à 1.
 """
 import os
 import time
@@ -153,6 +161,19 @@ def train(args):
             "[rl3] mode distribué non supporté en v1 : le worker rl2 ne "
             "porte ni sonde ni séquences. Lancer en local (sans --serve).")
     return _train(args)
+
+
+def _cpu_sd(obj):
+    """Clone récursif CPU d'un state_dict (les optimiseurs ont des dicts
+    imbriqués de tenseurs ; torch.load(map_location=dev) les remettra en
+    place, et Adam re-caste vers le device des paramètres au chargement)."""
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, dict):
+        return {k: _cpu_sd(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_cpu_sd(v) for v in obj)
+    return obj
 
 
 def build_stack(args, dev, seed=None, collector=True):
@@ -269,6 +290,19 @@ def _train(args):
             kw['rl3_side'] = {k: v.detach().cpu().clone()
                               for k, v in side.state_dict().items()}
             kw['rl3_side_cfg'] = side.config()
+        # état d'entraînement rl3 -> --resume reprend au numero d'update
+        # courant (poids, Adam, beta, lr, kl-target, garde-fous), pas a 0
+        kw['rl3_state'] = {
+            'upd': int(kw.get('step', 0) or 0),
+            'beta': beta, 'lr': lr, 'kl_target': kl_target,
+            'pos_streak': pos_streak, 'stop0_streak': stop0_streak,
+            'strikes': strikes, 'best_delta': best_delta,
+        }
+        kw['rl3_opt'] = _cpu_sd(opt.state_dict())
+        if opt_side is not None:
+            kw['rl3_opt_side'] = _cpu_sd(opt_side.state_dict())
+        if opt_rep is not None:
+            kw['rl3_opt_rep'] = _cpu_sd(opt_rep.state_dict())
         policy.save(path, **kw)
 
     lr = args.lr
@@ -284,6 +318,71 @@ def _train(args):
     best_delta = 0.0
     strikes = 0
     cache = {}
+    start_upd = 0
+    if args.resume:
+        ck_r = torch.load(args.resume, map_location=dev, weights_only=False)
+        st = ck_r.get('rl3_state') if isinstance(ck_r, dict) else None
+        if st:
+            # reprise complète d'un checkpoint rl3 : compteurs et états
+            start_upd = int(st.get('upd', 0))
+            lr = float(st.get('lr', lr))
+            beta = float(st.get('beta', beta))
+            kl_target = float(st.get('kl_target', kl_target))
+            pos_streak = int(st.get('pos_streak', 0))
+            stop0_streak = int(st.get('stop0_streak', 0))
+            strikes = int(st.get('strikes', 0))
+            best_delta = float(st.get('best_delta', 0.0))
+            for g_ in opt.param_groups:
+                g_['lr'] = lr
+            resumed = []
+            try:
+                opt.load_state_dict(_cpu_sd(ck_r['rl3_opt']))
+                resumed.append('Adam')
+            except Exception as e:
+                print(f"[rl3] état Adam NON repris ({e})", flush=True)
+            if side is not None and 'rl3_side' in ck_r:
+                try:
+                    side.load_state_dict(ck_r['rl3_side'])
+                    if 'rl3_opt_side' in ck_r:
+                        opt_side.load_state_dict(
+                            _cpu_sd(ck_r['rl3_opt_side']))
+                    resumed.append('side')
+                except Exception as e:
+                    print(f"[rl3] réseau séquentiel NON repris ({e})",
+                          flush=True)
+            if aux is not None and 'rl3_opt_rep' in ck_r:
+                try:
+                    opt_rep.load_state_dict(_cpu_sd(ck_r['rl3_opt_rep']))
+                    resumed.append('aux')
+                except Exception as e:
+                    print(f"[rl3] état Adam aux NON repris ({e})", flush=True)
+            # garde-fou : relier best_sd au best.pt existant (meilleur delta)
+            best_p = os.path.join(args.output_dir, 'best.pt')
+            if best_delta > 0 and os.path.isfile(best_p):
+                try:
+                    ck_b = torch.load(best_p, map_location='cpu',
+                                      weights_only=False)
+                    d_b = float(ck_b.get('delta_rank', 0.0))
+                    if d_b >= best_delta:
+                        best_sd = dict(ck_b['policy'])
+                        best_delta = d_b
+                        resumed.append('best.pt')
+                except Exception as e:
+                    print(f"[rl3] best.pt non relu ({e})", flush=True)
+            print(f"[rl3] reprise : upd {start_upd} -> "
+                  f"{args.total_updates}, beta={beta:g}, lr={lr:g}, "
+                  f"kl-target={kl_target:g}, best_delta={best_delta:+.3f} "
+                  f"({', '.join(resumed) or 'poids seuls'})", flush=True)
+        else:
+            print("[rl3] checkpoint sans état rl3 (SL brut) : reprise des "
+                  "poids seuls, upd repart à 1", flush=True)
+    if start_upd >= args.total_updates:
+        print(f"[rl3] upd {start_upd} >= total-updates "
+              f"{args.total_updates} : rien à entraîner — monter "
+              f"--total-updates.", flush=True)
+        if pool is not None:
+            pool.close()
+        return policy
     print(f"[rl3] dev={dev} params entraînables={policy.n_trainable():,} "
           f"lr={lr:g} T={args.temperature} reward={args.reward_mode} "
           f"pfsp={args.pfsp_frac:g} ctrl={args.ctrl_frac:g} "
@@ -297,7 +396,7 @@ def _train(args):
           flush=True)
 
     t0 = time.time()
-    for upd in range(1, args.total_updates + 1):
+    for upd in range(start_upd + 1, args.total_updates + 1):
         tc0 = time.time()
         if pool is not None:
             pool.sync(policy)

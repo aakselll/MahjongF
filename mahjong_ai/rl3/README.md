@@ -157,6 +157,27 @@ l'éval appariée et les replays de contrôle entre workers, puis fusionne.
   l'inférence worker devient plus lente mais le stepping Python domine déjà ;
   c'est le mode éprouvé des workers rl2 distribués (même drapeau `--device`).
 
+### 4.5 Reprise d'un run — `--resume`
+
+Depuis un `latest.pt`/`best.pt` produit par rl3, l'état d'entraînement
+**complet** est restauré : poids policy, états Adam (policy, side, aux),
+`beta`, `lr`, `kl-target`, réseau séquentiel, compteur d'updates et
+garde-fous (streaks, strikes, best_delta — `best_sd` est relié au
+`best.pt` existant). La boucle reprend à `upd N+1` : les updates ne
+repartent PAS de 1, les graines de collecte (`seed + upd*10000`) et le
+planning `--eval-every`/`--save-every` continuent en absolu.
+
+* `--total-updates` reste le numéro d'update **final absolu** : reprendre
+  la commande telle quelle (même `--total-updates 1200`) continue le même
+  run ; pour aller plus loin, monter la valeur.
+* La ligne `[rl3] reprise : upd N -> M, beta=..., lr=..., ... (Adam, side,
+  aux)` résume ce qui a été restauré ; si un état ne peut pas l'être
+  (config modifiée), il est listé en « NON repris » et le run continue.
+* Un checkpoint SL brut (sans clé `rl3_state`, ex. `sl_unified/discard.pt`)
+  ne reprend que les poids : upd repart à 1, avec un avertissement.
+* Arrêt avant `--total-updates` (Ctrl-C, OOM corrigé, etc.) : relancer la
+  même commande avec `--resume checkpoints\rl3_run1\latest.pt`.
+
 ## 5. Protocole conseillé
 
 ```bat
@@ -178,7 +199,7 @@ run ; `err` doit rester ≈ 0. Comme toujours dans ce dépôt : la non-régressi
 se juge sur `[EVAL] delta ± SE`, les métriques denses servent à DIRIGER, pas
 à conclure.
 
-Tests : `python -m mahjong_ai.test_rl3_mikiri` (CPU, ~2 min).
+Tests : `python -m mahjong_ai.test_rl3_mikiri` (CPU, ~4 min).
 
 ## 6. Limites honnêtes
 
