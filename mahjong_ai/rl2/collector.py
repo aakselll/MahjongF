@@ -149,8 +149,13 @@ ROUND_FEAT_DIM = 9
 
 class Collector:
     def __init__(self, policy, heads, grp=None, n_envs=8, seed=0,
-                 reward_mode='grp', device='cpu'):
+                 reward_mode='grp', device='cpu', call_policy=False):
         self.policy, self.heads, self.device = policy, heads, device
+        # [RL3-calls] les décisions d'appels (riichi/chow/pong/kong) des
+        # sièges learner sont échantillonnées par les têtes RL de la policy
+        # (au lieu de l'argmax SL figé) et enregistrées comme transitions
+        # ('head' = nom de la tête). Les adversaires restent au SL figé.
+        self.call_policy = bool(call_policy)
         if reward_mode == 'grp' and grp is None:
             print("[rl2] pas de GRP -> reward_mode 'score'", flush=True)
             reward_mode = 'score'
@@ -310,8 +315,14 @@ class Collector:
             actions = {}
             for key, positions in groups.items():
                 reqs = [active[p].req for p in positions]
+                # [RL3-calls] le groupe d'appels mélange sièges learner et
+                # adversaires : flags par requête pour décider chaque seat
+                # avec le bon réseau.
+                lf = [active[p].req['seat'] in active[p].learners
+                      for p in positions]
                 acts, extras, dangers = self._decide(
-                    key, reqs, sample, learner_net, sample_opponents, collect)
+                    key, reqs, sample, learner_net, sample_opponents, collect,
+                    lf)
                 for i, p in enumerate(positions):
                     actions[p] = (
                         acts[i],
@@ -322,6 +333,7 @@ class Collector:
                 slot = active[p]
                 a, ex, dng = actions[p]
                 if ex is not None and collect:
+                    at = slot.req['action_type']
                     tr = {
                         'seat': slot.req['seat'], 'round': slot.round_idx,
                         'obs': np.asarray(slot.req['obs'], dtype=np.float16),
@@ -329,7 +341,12 @@ class Collector:
                                            dtype=np.float16),
                         'action': int(a), 'logp_all': ex,
                         'danger': dng}
-                    if self.collect_priv:
+                    if at != DISCARD:
+                        # [RL3-calls] transition d'appel : tête émettrice,
+                        # pas de features spécifiques discard (danger/priv/
+                        # seq/sonde restent réservées aux défauusses).
+                        tr['head'] = _KEY.get(at, 'call')
+                    elif self.collect_priv:
                         tr['priv'], tr['aux'] = extract_priv(
                             slot.env.round_env, slot.req['seat'],
                             slot.req['mask'])
@@ -386,12 +403,16 @@ class Collector:
 
     @torch.no_grad()
     def _decide(self, key, reqs, sample, learner_net, sample_opp,
-                collect=False):
+                collect=False, learner_flags=None):
         """Retourne (actions, logp_all | None, danger | None).
 
         danger : par requête [p_max légal, p_moyenne légale] — features de
         baseline qui ne dépendent QUE de l'état (jamais de l'action choisie,
-        sinon biais du gradient) ; calculé seulement en collecte train."""
+        sinon biais du gradient) ; calculé seulement en collecte train.
+        [RL3-calls] pour une tête d'appel : les sièges learner passent par la
+        tête RL de la policy (échantillonnée à T en train, argmax en éval ;
+        logp_all renvoyé pour le PPO), les autres sièges restent à l'argmax
+        SL figé (comportement historique)."""
         B = len(reqs)
         opp_idx = None
         if isinstance(key, tuple):
@@ -410,8 +431,38 @@ class Collector:
             model = self.heads.get(key)
             if model is None:
                 return np.zeros(B, dtype=np.int64), None, None
-            lg = model(x) + (m - 1.0) * 1e9
-            return lg.argmax(-1).cpu().numpy().astype(np.int64), None, None
+            pc = getattr(self.policy, 'calls', None)
+            rl = (self.call_policy and learner_net == 'policy' and pc is not
+                  None and key in pc and learner_flags is not None
+                  and any(learner_flags))
+            if not rl:
+                lg = model(x) + (m - 1.0) * 1e9
+                return lg.argmax(-1).cpu().numpy().astype(np.int64), \
+                    None, None
+            n_out = pc[key]['n_out']
+            acts = np.zeros(B, dtype=np.int64)
+            extras = [None] * B
+            rl_i = [i for i, f in enumerate(learner_flags) if f]
+            fx_i = [i for i in range(B) if not learner_flags[i]]
+            if fx_i:                       # adversaires : SL figé (inchangé)
+                lgf = model(x[fx_i]) + (m[fx_i] - 1.0) * 1e9
+                a_f = lgf.argmax(-1).cpu().numpy().astype(np.int64)
+                for j, i in enumerate(fx_i):
+                    acts[i] = a_f[j]
+            x_r, m_r = x[rl_i], m[rl_i][:, :n_out]
+            lg = masked_logits(pc[key]['net'](x_r), m_r,
+                               self.policy.temperature)
+            lp = torch.log_softmax(lg, -1)
+            if sample:
+                a_r = torch.multinomial(lp.exp(), 1).squeeze(1)
+            else:
+                a_r = lg.argmax(-1)
+            a_r = a_r.cpu().numpy().astype(np.int64)
+            lp_np = lp.cpu().numpy().astype(np.float32)
+            for j, i in enumerate(rl_i):
+                acts[i] = a_r[j]
+                extras[i] = lp_np[j]
+            return acts, extras, None
         if key == 'opp':
             if opp_idx is not None:
                 net = self.opp_pool[opp_idx]

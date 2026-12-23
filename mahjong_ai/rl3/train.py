@@ -121,6 +121,20 @@ def build_parser():
                         "--worker-device cpu : les workers jouent et "
                         "infèrent sur CPU, le parent garde le GPU pour les "
                         "updates")
+    # [RL3-calls] entraînement des têtes d'appels (riichi/chow/pong/kong)
+    p.add_argument('--rl-calls', action='store_true',
+                   help="entraîner AUSSI les têtes d'appels en policy-"
+                        "gradient : échantillonnées par les têtes RL pendant "
+                        "la collecte (adversaires au SL figé), même recette "
+                        "que le discard (PPO clip, ancre KL avec ref figée, "
+                        "GRP pur, baseline ridge commune, contrôleur KL "
+                        "partagé). Reprise : les poids d'appels d'un "
+                        "checkpoint rl3 avec calls sont restaurés ; les "
+                        "ajouter en cours de run réinitialise Adam")
+    p.add_argument('--call-train-blocks', type=int, default=None,
+                   help="blocs résiduels entraînés PAR tête d'appel (défaut "
+                        "= --train-blocks ; 0 = tête binaire seule ; -1 = "
+                        "tronc entier)")
     return p
 
 
@@ -188,9 +202,16 @@ def build_stack(args, dev, seed=None, collector=True):
     use_priv = args.priv_baseline or use_aux
     use_seq = args.seq_weight > 0 or args.seq_baseline
     seed = args.seed if seed is None else int(seed)
+    # [RL3-calls] têtes d'appels entraînables (init = SL, ref figée) ;
+    # sans --rl-calls, RLPolicy est inchangée (comportement bit à bit).
+    call_kw = {}
+    if args.rl_calls:
+        ctb = (args.call_train_blocks if args.call_train_blocks is not None
+               else args.train_blocks)
+        call_kw = {'sl_frozen': args.sl_frozen, 'call_train_blocks': ctb}
     policy = RLPolicy(args.sl_discard, dev, train_blocks=args.train_blocks,
                       temperature=args.temperature, init_from=args.resume,
-                      rep_blocks=args.rep_blocks)
+                      rep_blocks=args.rep_blocks, **call_kw)
     place = BotScoring(args.place_profile, args.place_points_per_pt,
                        args.place_custom)
     if not collector:
@@ -203,7 +224,7 @@ def build_stack(args, dev, seed=None, collector=True):
                       seed=seed, reward_mode=args.reward_mode,
                       device=dev, place=place,
                       prober=None, probe_frac=args.probe_frac,
-                      seq_mode=use_seq)
+                      seq_mode=use_seq, call_policy=args.rl_calls)
     prober = None
     if args.probe_frac > 0:
         prober = Prober(policy, heads, device=dev, topk=args.probe_topk)
@@ -297,6 +318,7 @@ def _train(args):
             'beta': beta, 'lr': lr, 'kl_target': kl_target,
             'pos_streak': pos_streak, 'stop0_streak': stop0_streak,
             'strikes': strikes, 'best_delta': best_delta,
+            'calls_on': policy.calls is not None,
         }
         kw['rl3_opt'] = _cpu_sd(opt.state_dict())
         if opt_side is not None:
@@ -314,7 +336,7 @@ def _train(args):
     opp_names = ([os.path.basename(pth)
                   for pth in (args.opponent_discard or [])]
                  + (['SL'] if args.opp_include_sl else []))
-    best_sd = policy.state_dict()
+    best_sd = policy.full_state_dict()          # discard + têtes d'appels
     best_delta = 0.0
     strikes = 0
     cache = {}
@@ -335,11 +357,24 @@ def _train(args):
             for g_ in opt.param_groups:
                 g_['lr'] = lr
             resumed = []
-            try:
-                opt.load_state_dict(_cpu_sd(ck_r['rl3_opt']))
-                resumed.append('Adam')
-            except Exception as e:
-                print(f"[rl3] état Adam NON repris ({e})", flush=True)
+            # [RL3-calls] ajout/retrait des têtes d'appels depuis le ckpt :
+            # les paramètres d'Adam ne correspondent plus -> réinitialiser.
+            adam_ok = bool(st.get('calls_on', False)) == \
+                (policy.calls is not None)
+            if policy.calls is not None and not st.get('calls_on', False):
+                print("[rl3-calls] têtes d'appels initialisées au SL "
+                      "(checkpoint sans --rl-calls) ; Adam réinitialisé",
+                      flush=True)
+            elif st.get('calls_on', False) and policy.calls is None:
+                print("[rl3-calls] checkpoint AVEC têtes d'appels mais "
+                      "--rl-calls absent : elles restent au SL figé",
+                      flush=True)
+            if adam_ok:
+                try:
+                    opt.load_state_dict(_cpu_sd(ck_r['rl3_opt']))
+                    resumed.append('Adam')
+                except Exception as e:
+                    print(f"[rl3] état Adam NON repris ({e})", flush=True)
             if side is not None and 'rl3_side' in ck_r:
                 try:
                     side.load_state_dict(ck_r['rl3_side'])
@@ -394,6 +429,10 @@ def _train(args):
           f"{f' w={args.collect_workers}x{args.n_envs}' if args.collect_workers > 1 else ''}"
           f"{f' | RL3 priv={use_priv} aux={sorted(aux_w)} rep_blocks={args.rep_blocks}' if use_priv else ''}",
           flush=True)
+    if policy.calls is not None:
+        print(f"[rl3-calls] {policy.describe_calls()} — appels learner "
+              f"échantillonnés par les têtes RL (adversaires au SL figé), "
+              f"ancre KL partagée avec le discard", flush=True)
 
     t0 = time.time()
     for upd in range(start_upd + 1, args.total_updates + 1):
@@ -460,11 +499,21 @@ def _train(args):
             g = sm['gain']
             vr_s = f" vr[gain={'n/a' if g != g else format(g, '+.3f')}" \
                    f" steps={sm['steps']}]"
+        # [RL3-calls] métriques de la famille appels (diagnostic ; la klSL
+        # affichée reste la moyenne pondérée de toutes les décisions)
+        cstat = ''
+        if policy.calls is not None and i.get('n_calls'):
+            kc = m.get('kl_ref_calls')
+            ac = ms.get('sl_agree_calls')
+            cstat = (f" nCall={i['n_calls']}"
+                     f" klC={'n/a' if kc is None else format(kc, '.4f')}"
+                     f" agrC={'n/a' if ac is None else format(ac, '.3f')}")
         print(f"[upd {upd:4d}] n={i['n']} rk={_rank_of_learners(eps):.2f} "
               f"G.sd={i['g_std']:.2f} ev={i['ev']:+.3f}({i['baseline']})"
               f"{ctrl_s} "
               f"klold={m['kl_old']:.4f} klSL={ms['kl_ref']:.4f} "
               f"agree={ms['sl_agree']:.3f} H={ms['entropy']:.3f} "
+              f"{cstat} "
               f"clip={m['clip']:.2f} gn={m['gnorm']:.2f} "
               f"steps={m['n_steps']}{'*' if m['early_stop'] else ''} "
               f"beta={beta:.3g} drift={policy.weight_drift():.2e}"

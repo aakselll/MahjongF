@@ -178,7 +178,7 @@ class OracleCollector(Collector):
         return gamma > 0.0
 
     def _decide(self, key, reqs, sample, learner_net, sample_opp,
-                collect=False):
+                collect=False, learner_flags=None):
         if key == 'learner':
             gamma = self.oracle_gamma if collect else self.eval_oracle_gamma
             danger = self._danger_arch()
@@ -199,4 +199,5 @@ class OracleCollector(Collector):
                     pred=(preds[i] if preds is not None else None),
                     danger_channel=danger)
         return super()._decide(
-            key, reqs, sample, learner_net, sample_opp, collect=collect)
+            key, reqs, sample, learner_net, sample_opp, collect=collect,
+            learner_flags=learner_flags)

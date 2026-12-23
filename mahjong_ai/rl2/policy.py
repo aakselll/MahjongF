@@ -18,6 +18,7 @@ Choix de conception (cf. RL2.md, "pourquoi l'ancien RL divergeait") :
 """
 import contextlib
 import copy
+import os
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +28,8 @@ from mahjong_ai.agents.suphx_cnn import (
 )
 
 NEG = -1e4          # logit des actions illégales (fini : pas de NaN en KL)
+
+CALL_HEADS = ('riichi', 'chow', 'pong', 'kong')
 
 
 def load_state_any(path, device='cpu'):
@@ -52,7 +55,8 @@ def masked_logits(logits, mask, temperature=1.0):
 
 class RLPolicy:
     def __init__(self, sl_path, device='cpu', train_blocks=3,
-                 temperature=1.0, init_from=None, rep_blocks=0):
+                 temperature=1.0, init_from=None, rep_blocks=0,
+                 sl_frozen=None, call_train_blocks=None):
         sd, cfg, ck = load_state_any(sl_path, device)
         self.arch = {'channels': cfg.get('channels', 256),
                      'n_blocks': cfg.get('n_blocks', 16)}
@@ -68,9 +72,25 @@ class RLPolicy:
             p.requires_grad = False
         self.ref.eval()
 
-        if init_from is not None:               # reprise d'un run rl2
-            sd2, _, _ = load_state_any(init_from, device)
-            self.net.load_state_dict(sd2)
+        # [RL3-calls] têtes d'appels entraînables (riichi/chow/pong/kong) :
+        # même recette que le discard — même architecture que le SL, poids
+        # initiaux = SL (policy == SL au pas 0), ref figée pour l'ancre KL,
+        # seuls les K derniers blocs + la tête binaire sont entraînés.
+        # sl_frozen=None ou call_train_blocks=None -> pas d'appels en RL
+        # (comportement rl2/rl3 historique, bit à bit).
+        self.calls = None
+        if sl_frozen is not None and call_train_blocks is not None:
+            self._init_calls(sl_frozen, int(call_train_blocks), device)
+
+        if init_from is not None:               # reprise d'un run rl2/rl3
+            sd2, _, ck2 = load_state_any(init_from, device)
+            self.load_state_dict(sd2)           # route discard + calls
+            cn = ck2.get('call_nets') if isinstance(ck2, dict) else None
+            if cn and self.calls:               # poids des têtes d'appels
+                for h, csd in cn.items():
+                    if h in self.calls:
+                        self.calls[h]['net'].load_state_dict(csd)
+                        self.calls[h]['net'].eval()
 
         self.train_blocks = int(train_blocks)
         self._set_trainable()
@@ -84,6 +104,72 @@ class RLPolicy:
                              "train_blocks=-1 (tronc entier déjà PPO)")
         self.first_rep = max(0, self.first_trainable - self.rep_blocks)
         self.net.eval()
+
+    # -- [RL3-calls] têtes d'appels --------------------------------------- #
+    def _init_calls(self, sl_dir, k, device):
+        """Charge les têtes SL d'appels comme politiques entraînables (+ refs
+        figées). Une tête absente du dossier reste au SL figé du collector
+        (pas de RL pour elle). k = blocs résiduels entraînés par tête
+        (-1 = tronc entier, 0 = tête binaire seule)."""
+        self.calls = {}
+        for h in CALL_HEADS:
+            path = os.path.join(sl_dir, f'{h}.pt')
+            if not os.path.isfile(path):
+                continue
+            cck = torch.load(path, map_location=device, weights_only=False)
+            c = cck.get('config', {})
+            net = build_model(h, channels=c.get('channels', 256),
+                              n_blocks=c.get('n_blocks', 16),
+                              binary_hidden=c.get('binary_hidden', 256),
+                              in_channels=N_CHANNELS).to(device)
+            net.load_state_dict(cck['model_state_dict'])
+            net.eval()
+            ref = copy.deepcopy(net)
+            for p in ref.parameters():
+                p.requires_grad = False
+            ref.eval()
+            nb = len(net.trunk.blocks)
+            kb = nb if k < 0 else min(k, nb)
+            first = nb - kb
+            for p in net.parameters():
+                p.requires_grad = False
+            for b in net.trunk.blocks[first:]:
+                for p in b.parameters():
+                    p.requires_grad = True
+            for p in net.head.parameters():
+                p.requires_grad = True
+            if kb == nb:
+                for m in (net.trunk.input_conv, net.trunk.bn_in):
+                    for p in m.parameters():
+                        p.requires_grad = True
+            self.calls[h] = {
+                'net': net, 'ref': ref,
+                'n_out': 4 if h == 'chow' else 2,
+                'first_trainable': first, 'train_blocks': kb,
+                'arch': {'channels': c.get('channels', 256),
+                         'n_blocks': c.get('n_blocks', 16),
+                         'binary_hidden': c.get('binary_hidden', 256)}}
+        if not self.calls:
+            self.calls = None
+
+    def call_log_probs(self, h, x, mask):
+        """log pi_h(.|s) de la tête d'appel h (2 options, 4 pour chow)."""
+        net = self.calls[h]['net']
+        return F.log_softmax(masked_logits(net(x), mask, self.temperature),
+                             dim=-1)
+
+    @torch.no_grad()
+    def call_ref_log_probs(self, h, x, mask):
+        ref = self.calls[h]['ref']
+        return F.log_softmax(masked_logits(ref(x), mask, self.temperature),
+                             dim=-1)
+
+    def describe_calls(self):
+        if not self.calls:
+            return ''
+        ks = sorted(c['train_blocks'] for c in self.calls.values())
+        return (f"calls=on {','.join(sorted(self.calls))} (K={ks[0]}, "
+                f"{len(self.calls)}/4 têtes)")
 
     # -- gel partiel ----------------------------------------------------- #
     def _set_trainable(self):
@@ -103,7 +189,11 @@ class RLPolicy:
                     p.requires_grad = True
 
     def trainable_parameters(self):
-        return [p for p in self.net.parameters() if p.requires_grad]
+        ps = [p for p in self.net.parameters() if p.requires_grad]
+        if self.calls:
+            for c in self.calls.values():
+                ps += [p for p in c['net'].parameters() if p.requires_grad]
+        return ps
 
     def n_trainable(self):
         return sum(p.numel() for p in self.trainable_parameters())
@@ -199,33 +289,86 @@ class RLPolicy:
     # -- distance au SL --------------------------------------------------- #
     def weight_drift(self):
         """Norme relative ||theta - theta_SL|| / ||theta_SL|| (params
-        entraînables) : indicateur direct de dérive en espace des poids."""
+        entraînables) : indicateur direct de dérive en espace des poids.
+        [RL3-calls] cumule le discard et les têtes d'appels."""
         num, den = 0.0, 0.0
+        nets = [(self.net, self.ref)]
+        if self.calls:
+            nets += [(c['net'], c['ref']) for c in self.calls.values()]
         with torch.no_grad():
-            for (n, p), (_, q) in zip(self.net.named_parameters(),
-                                      self.ref.named_parameters()):
-                if p.requires_grad:
-                    num += float(((p - q) ** 2).sum())
-                    den += float((q ** 2).sum())
+            for net, ref in nets:
+                for (n, p), (_, q) in zip(net.named_parameters(),
+                                          ref.named_parameters()):
+                    if p.requires_grad:
+                        num += float(((p - q) ** 2).sum())
+                        den += float((q ** 2).sum())
         return (num / max(den, 1e-12)) ** 0.5
 
     # -- IO ---------------------------------------------------------------- #
     def state_dict(self):
+        """Poids du discard SEUL (format historique : 'policy' des
+        checkpoints, export, autoplayer — jamais de clés d'appels ici)."""
         return {k: v.detach().cpu().clone()
                 for k, v in self.net.state_dict().items()}
 
+    def full_state_dict(self):
+        """state_dict() + les têtes d'appels (clés préfixées 'call_<h>.').
+        Utilisé pour best.pt/latest.pt et le rollback du garde-fou."""
+        sd = self.state_dict()
+        if self.calls:
+            for h, c in self.calls.items():
+                for k, v in c['net'].state_dict().items():
+                    sd[f'call_{h}.{k}'] = v.detach().cpu().clone()
+        return sd
+
+    def sync_state_dict(self):
+        """Poids à diffuser aux workers : discard complet + la partie
+        ENTRAÎNABLE des têtes d'appels. Le préfixe gelé et les stats BN
+        (toujours en eval) ne changent jamais : inutile de les envoyer."""
+        sd = self.state_dict()
+        if self.calls:
+            for h, c in self.calls.items():
+                named = dict(c['net'].named_parameters())
+                for k, v in c['net'].state_dict().items():
+                    if k in named and named[k].requires_grad:
+                        sd[f'call_{h}.{k}'] = v.detach().cpu().clone()
+        return sd
+
     def load_state_dict(self, sd):
-        self.net.load_state_dict(sd)
+        """Charge un dict discard ('trunk.*'), un dict complet
+        ('call_<h>.*' en plus) ou un dict de sync (appels entraînables
+        seuls). strict=False : un checkpoint sans têtes d'appels se charge
+        dans une policy qui en porte (elles restent au SL) et réciproquement."""
+        disc, calls = {}, {}
+        for k, v in sd.items():
+            if k.startswith('call_'):
+                h, _, rest = k[5:].partition('.')
+                calls.setdefault(h, {})[rest] = v
+            else:
+                disc[k] = v
+        self.net.load_state_dict(disc, strict=False)
         self.net.eval()
+        if self.calls:
+            for h, c in self.calls.items():
+                if h in calls:
+                    c['net'].load_state_dict(calls[h], strict=False)
+                    c['net'].eval()
 
     def save(self, path, **extra):
-        import os
         sd = self.state_dict()
         ck = {'policy': sd, 'model_state_dict': sd, 'head_type': 'discard',
               'config': {'channels': self.arch['channels'],
                          'n_blocks': self.arch['n_blocks'],
                          'in_channels': N_CHANNELS},
               'rl2': True}
+        if self.calls:
+            ck['call_nets'] = {h: {k: v.detach().cpu().clone()
+                                   for k, v in c['net'].state_dict().items()}
+                               for h, c in self.calls.items()}
+            ck['rl3_calls'] = {h: {'arch': dict(c['arch']),
+                                   'train_blocks': c['train_blocks'],
+                                   'n_out': c['n_out']}
+                               for h, c in self.calls.items()}
         ck.update(extra)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         torch.save(ck, path)

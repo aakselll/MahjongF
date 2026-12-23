@@ -95,9 +95,10 @@ class R3Collector(Collector):
 
     def __init__(self, policy, heads, grp=None, n_envs=8, seed=0,
                  reward_mode='grp', device='cpu', place=None, prober=None,
-                 probe_frac=0.0, seq_mode=False):
+                 probe_frac=0.0, seq_mode=False, call_policy=False):
         super().__init__(policy, heads, grp=grp, n_envs=n_envs, seed=seed,
-                         reward_mode=reward_mode, device=device)
+                         reward_mode=reward_mode, device=device,
+                         call_policy=call_policy)
         self.place = place if place is not None else BotScoring('none')
         self.prober = prober
         self.probe_frac = float(probe_frac)

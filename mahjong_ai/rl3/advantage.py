@@ -23,7 +23,7 @@ transition, vide si sonde off) — consommé par le logging du trainer.
 import numpy as np
 
 from mahjong_ai.rl2.advantage import (
-    AdvantageEstimator, decision_features)
+    AdvantageEstimator, decision_features, DANGER_FEAT_DIM)
 from mahjong_ai.rl2.priv import PRIV_DIM
 from mahjong_ai.rl3.probe import probe_features, PROBE_FEAT_DIM
 
@@ -54,6 +54,9 @@ class R3AdvantageEstimator(AdvantageEstimator):
         seq_l, seq_ok = [], []
         probe_rows = []
         probe_gaps, probe_top1 = [], []
+        # [RL3-calls] transitions d'appels, par tête
+        c_obs, c_mask, c_act, c_lp = {}, {}, {}, {}
+        c_G, c_f, c_ctrl = {}, {}, {}
         for ep in episodes:
             Gr = self._round_returns(ep)
             ctrl_r = ep.get('ctrl_rewards') or {}
@@ -61,6 +64,33 @@ class R3AdvantageEstimator(AdvantageEstimator):
             for t in ep['transitions']:
                 key = (t['seat'], t['round'])
                 if key not in Gr:
+                    continue
+                h = t.get('head')
+                if h is not None:
+                    # [RL3-calls] décision d'appel : mêmes blocs de features
+                    # que le discard (ridge commune -> MÊME largeur), avec
+                    # zéros pour les blocs sans données d'appel (danger,
+                    # priv, sonde : DISCARD seulement) ; la colonne seq est
+                    # ajoutée après la boucle comme pour le discard.
+                    f = [ep['round_ctx'][key],
+                         np.array([grp_ctx.get(key, 0.0)], np.float32),
+                         decision_features(t['obs']),
+                         np.zeros(DANGER_FEAT_DIM, np.float32)]
+                    if self.priv:
+                        pv = t.get('priv')
+                        f.append(np.zeros(PRIV_DIM, np.float32) if pv is None
+                                 else np.asarray(pv, np.float32))
+                    if self.probe_feat:
+                        f.append(probe_features(t.get('probe')))
+                    c_obs.setdefault(h, []).append(t['obs'])
+                    c_mask.setdefault(h, []).append(t['mask'])
+                    c_act.setdefault(h, []).append(t['action'])
+                    c_lp.setdefault(h, []).append(t['logp_all'])
+                    c_G.setdefault(h, []).append(Gr[key])
+                    c_f.setdefault(h, []).append(np.concatenate(f))
+                    c = ctrl_r.get(key)
+                    c_ctrl.setdefault(h, []).append(
+                        np.nan if c is None else float(c))
                     continue
                 obs.append(t['obs'])
                 mask.append(t['mask'])
@@ -122,6 +152,12 @@ class R3AdvantageEstimator(AdvantageEstimator):
             seq_val = self._seq_values(seq_b, seq_valid)
             X = np.concatenate([X, seq_val[:, None].astype(np.float32)],
                                axis=1)
+            # [RL3-calls] colonne seq à zéro pour les appels (pas de
+            # capture hors discard, collector rl3) -> même largeur que X
+            # pour la ridge commune.
+            for h in c_f:
+                c_f[h] = [np.concatenate([r, np.zeros(1, np.float32)])
+                          for r in c_f[h]]
 
         # ---- [T1] control variate duplicate (manches contrôlées) ----
         G_work, ev_ctrl, n_ctrl = self._apply_ctrl(G, C, has_ctrl)
@@ -147,6 +183,11 @@ class R3AdvantageEstimator(AdvantageEstimator):
             self.adv_scale = m * self.adv_scale + (1 - m) * max(sd, 1e-3)
         A_n = np.clip(A / self.adv_scale, -self.adv_clip, self.adv_clip)
         ev_tot = 1.0 - float(A.var()) / max(float(G.var()), 1e-8)
+
+        # --- [RL3-calls] avantages des têtes d'appels (helper commun) ---
+        calls_b, n_calls, ev_calls = self._build_calls(
+            c_obs, c_mask, c_act, c_lp, c_G, c_f, c_ctrl)
+
         aux_b = None
         if (self.priv or self.collect_aux) and any(aux_l['valid']):
             aux_b = {'oh': np.stack(aux_l['oh']), 'wt': np.stack(aux_l['wt']),
@@ -159,6 +200,7 @@ class R3AdvantageEstimator(AdvantageEstimator):
             'action': np.asarray(act, np.int64),
             'logp_old_all': np.stack(lp_old).astype(np.float32),
             'adv': A_n.astype(np.float32), 'G': G,
+            'calls': calls_b or None,
             'seq': seq_b, 'seq_valid': seq_valid,
             'probe': probe_rows,
             'info': {'baseline': used, 'ev': ev_tot, 'ev_ridge': ev,
@@ -172,4 +214,8 @@ class R3AdvantageEstimator(AdvantageEstimator):
                      'probe_top1': (float(np.mean(probe_top1))
                                     if probe_top1 else float('nan')),
                      'n_probe': len(probe_gaps),
-                     'n': len(G)}}
+                     'n': len(G),
+                     'n_calls': n_calls,
+                     'ev_calls': ev_calls,
+                     'n_call': {h: int(calls_b[h]['n'])
+                                for h in calls_b}}}

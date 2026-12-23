@@ -21,11 +21,19 @@ def export(ckpt, out_dir, sl_frozen_dir=None):
     torch.save({'model_state_dict': sd, 'head_type': 'discard',
                 'config': cfg, 'rl2_step': ck.get('step')},
                os.path.join(out_dir, 'discard.pt'))
-    if sl_frozen_dir:
-        for h in ('riichi', 'chow', 'pong', 'kong'):
+    # [RL3-calls] têtes d'appels entraînées si présentes, sinon copies du SL
+    call_nets = ck.get('call_nets') or {}
+    call_cfg = ck.get('rl3_calls') or {}
+    for h in ('riichi', 'chow', 'pong', 'kong'):
+        out = os.path.join(out_dir, f'{h}.pt')
+        if h in call_nets:
+            hc = dict(call_cfg.get(h, {}).get('arch') or {})
+            torch.save({'model_state_dict': call_nets[h], 'head_type': h,
+                        'config': hc, 'rl2_step': ck.get('step')}, out)
+        elif sl_frozen_dir:
             src = os.path.join(sl_frozen_dir, f'{h}.pt')
             if os.path.isfile(src):
-                shutil.copy2(src, os.path.join(out_dir, f'{h}.pt'))
+                shutil.copy2(src, out)
     print(f"[export] -> {out_dir}/discard.pt", flush=True)
 
 

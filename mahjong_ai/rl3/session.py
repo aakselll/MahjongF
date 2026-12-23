@@ -145,6 +145,14 @@ class ContinuationPolicy:
             return self._argmax(net, req['obs'], req['mask'])
         model = self.heads.get(_HEAD_MODEL.get(t)) if t in _HEAD_MODEL else None
         if model is not None:
+            # [RL3-calls] siège learner : tête RL d'appel si elle existe
+            # (comportement de déploiement du candidat, argmax sans T) ;
+            # sinon (tête non entraînée ou replay du SL) : SL figé.
+            h = _HEAD_MODEL.get(t)
+            pc = getattr(self.policy, 'calls', None)
+            if (req['seat'] == learner_seat and pc is not None
+                    and h in pc):
+                return self._argmax(pc[h]['net'], req['obs'], req['mask'])
             return self._argmax(model, req['obs'], req['mask'])
         return 0
 

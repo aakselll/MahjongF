@@ -51,6 +51,9 @@ from mahjong_ai.rl2.priv import PRIV_DIM
 _O = _OFFSET
 DEC_FEAT_DIM = 10          # 8 historiques + dora_ind_visible + hand_pairs
 DANGER_FEAT_DIM = 2        # [p_max légal, p_moyenne légale] (0 si pas de tête)
+CALL_MIN_N = 8             # [RL3-calls] nb min de décisions d'appel par tête
+                           # et par update pour que PPO l'entraîne (en dessous,
+                           # la tête est laissée au SL pour cet update)
 
 
 def decision_features(obs):
@@ -166,7 +169,7 @@ class AdvantageEstimator:
         self.ctrl_mean = None
 
     # ---------------------------------------------------------------- #
-    def _apply_ctrl(self, G, C, has_ctrl):
+    def _apply_ctrl(self, G, C, has_ctrl, update=True):
         """[T1] Applique le control variate aux manches contrôlées.
 
         G (n,) retours ; C (n,) retours du SL sur les mêmes donnes (nan où
@@ -174,7 +177,10 @@ class AdvantageEstimator:
         A' = G - beta (G_sl - E[G_sl]) utilise l'estimation PRÉCÉDENTE de
         (beta, E[G_sl]) (honnête), puis les stats sont mises à jour avec le
         batch courant. G_sl ne dépend d'aucune action du candidat -> non
-        biaisé ; beta/mean passés = constants pour le batch courant."""
+        biaisé ; beta/mean passés = constants pour le batch courant.
+        update=False [RL3-calls] : applique les stats courantes SANS les
+        mettre à jour (les transitions d'appels partagent le même ctrl
+        variate que le discard sans le compter deux fois)."""
         G_work = G.copy()
         n_ctrl = int(has_ctrl.sum())
         ev_ctrl = float('nan')
@@ -192,11 +198,12 @@ class AdvantageEstimator:
                 ev_ctrl = 1.0 - float(Gc_corr.var()) / max(float(Gc.var()),
                                                            1e-8)
                 G_work[has_ctrl] = Gc_corr
-            m = self.ctrl_momentum
-            self.ctrl_beta = (beta_b if self.ctrl_beta is None
-                              else m * self.ctrl_beta + (1 - m) * beta_b)
-            self.ctrl_mean = (mean_b if self.ctrl_mean is None
-                              else m * self.ctrl_mean + (1 - m) * mean_b)
+            if update:
+                m = self.ctrl_momentum
+                self.ctrl_beta = (beta_b if self.ctrl_beta is None
+                                  else m * self.ctrl_beta + (1 - m) * beta_b)
+                self.ctrl_mean = (mean_b if self.ctrl_mean is None
+                                  else m * self.ctrl_mean + (1 - m) * mean_b)
         return G_work, ev_ctrl, n_ctrl
 
     def _round_returns(self, ep):
@@ -210,10 +217,50 @@ class AdvantageEstimator:
                 G[(s, k)] = run
         return G
 
+    def _build_calls(self, c_obs, c_mask, c_act, c_lp, c_G, c_f, c_ctrl):
+        """[RL3-calls] avantages des têtes d'appels : baseline ridge COMMUNE
+        (prédiction + ré-ajustement avec les lignes d'appels) et échelle
+        d'avantage du discard (mêmes unités de reward). Le ctrl variate est
+        appliqué SANS re-mettre à jour (beta, E[G_sl]). Une tête avec moins
+        de CALL_MIN_N décisions dans l'update n'est pas entraînée (retardée
+        au SL pour cet update ; ses retours nourrissent quand même la
+        ridge). Retourne (batch par tête, nb total retenu, ev_calls)."""
+        calls_b, n_calls, ev_c_num, ev_c_den = {}, 0, 0.0, 0.0
+        for h in sorted(c_obs):
+            Xh = np.stack(c_f[h]).astype(np.float32)
+            Gh = np.asarray(c_G[h], np.float32)
+            Ch = np.asarray(c_ctrl[h], np.float32)
+            Gw, _, _ = self._apply_ctrl(Gh, Ch, np.isfinite(Ch),
+                                        update=False)
+            predh = self.baseline.predict(Xh) if self.use_baseline else None
+            Ah = Gw - predh if predh is not None else Gw - Gw.mean()
+            if self.use_baseline:
+                self.baseline.add(Xh, Gw)
+            ev_c_num += float(Ah.var()) * len(Ah)
+            ev_c_den += float(Gh.var()) * len(Gh)
+            n_h = len(Gh)
+            if n_h >= CALL_MIN_N:
+                calls_b[h] = {
+                    'obs': np.stack(c_obs[h]),
+                    'mask': np.stack(c_mask[h]),
+                    'action': np.asarray(c_act[h], np.int64),
+                    'logp_old_all': np.stack(c_lp[h]).astype(np.float32),
+                    'adv': np.clip(Ah / max(self.adv_scale, 1e-6),
+                                   -self.adv_clip,
+                                   self.adv_clip).astype(np.float32),
+                    'G': Gh, 'n': n_h}
+                n_calls += n_h
+        ev_calls = (1.0 - ev_c_num / max(ev_c_den, 1e-8)) if ev_c_den else \
+            float('nan')
+        return calls_b, n_calls, ev_calls
+
     def build(self, episodes):
         obs, mask, act, lp_old, G, feats, ctrl = [], [], [], [], [], [], []
         aux_l = {'oh': [], 'wt': [], 'tp': [], 'rk': [], 'valid': []}
         rank_sum, n_games = 0.0, 0
+        # [RL3-calls] transitions d'appels, par tête (masques 2 ou 4 options)
+        c_obs, c_mask, c_act, c_lp = {}, {}, {}, {}
+        c_G, c_f, c_ctrl = {}, {}, {}
         for ep in episodes:
             Gr = self._round_returns(ep)
             ctrl_r = ep.get('ctrl_rewards') or {}       # [T1] (s, k) -> G_sl
@@ -221,6 +268,30 @@ class AdvantageEstimator:
             for t in ep['transitions']:
                 key = (t['seat'], t['round'])
                 if key not in Gr:
+                    continue
+                h = t.get('head')
+                if h is not None:
+                    # [RL3-calls] décision d'appel : mêmes features de
+                    # baseline que le discard (contexte de manche + main +
+                    # danger/priv à zéros) -> même largeur pour la ridge
+                    # commune ; échelle d'avantage partagée.
+                    f = [ep['round_ctx'][key],
+                         np.array([grp_ctx.get(key, 0.0)], np.float32),
+                         decision_features(t['obs']),
+                         np.zeros(DANGER_FEAT_DIM, np.float32)]
+                    if self.priv:
+                        pv = t.get('priv')
+                        f.append(np.zeros(PRIV_DIM, np.float32) if pv is None
+                                 else np.asarray(pv, np.float32))
+                    c_obs.setdefault(h, []).append(t['obs'])
+                    c_mask.setdefault(h, []).append(t['mask'])
+                    c_act.setdefault(h, []).append(t['action'])
+                    c_lp.setdefault(h, []).append(t['logp_all'])
+                    c_G.setdefault(h, []).append(Gr[key])
+                    c_f.setdefault(h, []).append(np.concatenate(f))
+                    c = ctrl_r.get(key)
+                    c_ctrl.setdefault(h, []).append(
+                        np.nan if c is None else float(c))
                     continue
                 obs.append(t['obs'])
                 mask.append(t['mask'])
@@ -280,6 +351,11 @@ class AdvantageEstimator:
         A_n = np.clip(A / self.adv_scale, -self.adv_clip, self.adv_clip)
         # EV totale (headline) : variance restante vs G BRUT (avant contrôle)
         ev_tot = 1.0 - float(A.var()) / max(float(G.var()), 1e-8)
+
+        # --- [RL3-calls] avantages des têtes d'appels ---
+        calls_b, n_calls, ev_calls = self._build_calls(
+            c_obs, c_mask, c_act, c_lp, c_G, c_f, c_ctrl)
+
         aux_b = None
         if (self.priv or self.collect_aux) and any(aux_l['valid']):
             aux_b = {'oh': np.stack(aux_l['oh']), 'wt': np.stack(aux_l['wt']),
@@ -292,10 +368,15 @@ class AdvantageEstimator:
             'action': np.asarray(act, np.int64),
             'logp_old_all': np.stack(lp_old).astype(np.float32),
             'adv': A_n.astype(np.float32), 'G': G,
+            'calls': calls_b or None,
             'info': {'baseline': used, 'ev': ev_tot, 'ev_ridge': ev,
                      'ev_ctrl': ev_ctrl,
                      'ctrl_beta': self.ctrl_beta,
                      'n_ctrl': n_ctrl,
                      'g_std': float(G.std()),
                      'adv_std_raw': sd, 'adv_scale': self.adv_scale,
-                     'n': len(G)}}
+                     'n': len(G),
+                     'n_calls': n_calls,
+                     'ev_calls': ev_calls,
+                     'n_call': {h: int(calls_b[h]['n'])
+                                for h in calls_b}}}

@@ -218,8 +218,11 @@ class ParallelPool:
 
     def sync(self, policy):
         """Diffuse les poids courants de la policy (clones cpu) à tous les
-        workers. À appeler avant chaque collecte et avant chaque éval."""
-        sd = policy.state_dict()
+        workers. À appeler avant chaque collecte et avant chaque éval.
+        [RL3-calls] sync_state_dict() ajoute la partie entraînable des
+        têtes d'appels (le préfixe gelé + stats BN ne bougent jamais)."""
+        sd = (policy.sync_state_dict()
+              if hasattr(policy, 'sync_state_dict') else policy.state_dict())
         for c in self.conns:
             c.send(('w', sd))
 
