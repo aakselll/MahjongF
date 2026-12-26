@@ -261,10 +261,12 @@ def run():
           "5mr" in rec[2])
 
     # E3 : zimo offert -> ZIMO prioritaire sur la defausse
+    # (main gagnante : le serveur n'offre un zimo que sur une main complete ;
+    # une offre sur main non gagnante est stale et doit rester fermee)
     g = Game(mod)
     g.send("ActionNewRound", chang=0, ju=0, ben=0, scores=[25000] * 4,
            tiles=['1m', '1m', '1m', '2m', '3m', '4m', '5m', '6m',
-                  '7m', '8m', '1z', '1z', '2z'],
+                  '7m', '9m', '1z', '1z', '1z'],
            doras=['1m'], left_tile_count=69)
     g.me_draw('9m')
     s = g.s

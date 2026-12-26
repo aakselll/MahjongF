@@ -1441,14 +1441,18 @@ def _offered_ankan_tiles(ops):
 
 
 def _riichi_ankan_tiles(state, ops):
+    """[FIX RIICHI-ANKAN] Kan fermes offerts pendant riichi.
+
+    Le serveur (Mahjong Soul / Tenhou) n'offre l'ankan en riichi QUE si les
+    attentes ne changent pas -> on fait confiance a l'offre. L'ancien filtre
+    `tile == tuile_piochee` rejetait le cas des 4 copies DEJA en main au
+    moment du riichi (kan sur une tuile non piochee) -> kan juges illegaux.
+    """
     if state.my_seat is None:
-        return []
-    drawn = state._last_draw_per_seat[state.my_seat]
-    if drawn is None or not 0 <= drawn < N_TILES:
         return []
     return [
         tile for tile in _offered_ankan_tiles(ops)
-        if tile == drawn and state.hand_counts[tile] == 4
+        if 0 <= tile < N_TILES and state.hand_counts[tile] == 4
     ]
 
 
@@ -1637,7 +1641,13 @@ def has_yaku(state, win_tile, hand=None, is_tsumo=False):
         config = HandConfig(
             is_tsumo=bool(is_tsumo),
             is_riichi=bool(state.own_riichi),
-            is_houtei=(state.wall_remaining == 0),
+            # [FIX AGARI-DERNIERE-TUILE] houtei = ron sur la derniere
+            # DEFAUSSE ; sur une pioche c'est HAITEI. Avant :
+            # is_houtei=(wall==0) etait passe meme pour un tsumo -> la lib
+            # rejetait ('houtei_with_tsumo_not_allowed') -> aucun yaku ->
+            # tsumo refuse systematiquement sur la derniere tuile du mur.
+            is_houtei=(state.wall_remaining == 0 and not is_tsumo),
+            is_haitei=(state.wall_remaining == 0 and bool(is_tsumo)),
             player_wind=seat_wind,
             round_wind=round_wind,
             options=OptionalRules(has_open_tanyao=True,
@@ -1688,7 +1698,13 @@ def get_win_value(state, win_tile, is_tsumo, hand=None):
         config = HandConfig(
             is_tsumo=bool(is_tsumo),
             is_riichi=bool(state.own_riichi),
-            is_houtei=(state.wall_remaining == 0),
+            # [FIX AGARI-DERNIERE-TUILE] houtei = ron sur la derniere
+            # DEFAUSSE ; sur une pioche c'est HAITEI. Avant :
+            # is_houtei=(wall==0) etait passe meme pour un tsumo -> la lib
+            # rejetait ('houtei_with_tsumo_not_allowed') -> aucun yaku ->
+            # tsumo refuse systematiquement sur la derniere tuile du mur.
+            is_houtei=(state.wall_remaining == 0 and not is_tsumo),
+            is_haitei=(state.wall_remaining == 0 and bool(is_tsumo)),
             player_wind=seat_wind,
             round_wind=round_wind,
             options=OptionalRules(has_open_tanyao=True,
