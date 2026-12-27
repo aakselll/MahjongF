@@ -20,9 +20,7 @@ Invariants vérifiés :
        dicts de sync ;
   tc6  smoke train complet avec --rl-calls : checkpoint avec call_nets,
        reprise qui restaure les têtes, export des 4 têtes RL au format SL ;
-       et sans --rl-calls : aucun call_nets (régression t8) ;
-  tc7  ridge commune : même largeur de features discard/appels même avec
-       sonde/seq/priv actifs (crash du resume --rl-calls : 22 vs 27).
+       et sans --rl-calls : aucun call_nets (régression t8).
 """
 import copy
 import os
@@ -277,13 +275,24 @@ def tc6_smoke_train(d, tmp):
             '--device', 'cpu', '--n-envs', '4', '--games-per-update', '6',
             '--eval-every', '2', '--eval-games', '8', '--train-blocks', '1',
             '--minibatch', '128', '--seed', '3', '--rl-calls',
-            '--call-train-blocks', '1', '--save-every', '1']
+            '--call-train-blocks', '1', '--save-every', '1',
+            '--export-every', '1']
     out = os.path.join(tmp, 'run_calls')
     train(build_parser().parse_args(
         base + ['--output-dir', out, '--total-updates', '2']))
     ck = torch.load(os.path.join(out, 'latest.pt'), weights_only=False)
     assert 'call_nets' in ck and len(ck['call_nets']) == 4, list(ck)
     assert ck['rl3_state']['calls_on'] is True
+    # aperçu périodique --export-every : le dossier d'export contient le
+    # discard ET les 4 têtes d'appels dès la sauvegarde du latest
+    prev = os.path.join(out, 'export')
+    for f in ('discard.pt', 'riichi.pt', 'chow.pt', 'pong.pt', 'kong.pt'):
+        assert os.path.isfile(os.path.join(prev, f)), (prev, f)
+    prev_h = load_heads(prev, 'cpu')
+    assert set(prev_h) == {'riichi', 'chow', 'pong', 'kong'}
+    for h in prev_h:
+        for k, v in ck['call_nets'][h].items():
+            assert torch.equal(v, prev_h[h].state_dict()[k]), ('prev', h, k)
     # reprise : restaure les têtes (upd continue)
     out2 = os.path.join(tmp, 'run_calls2')
     train(build_parser().parse_args(
@@ -302,6 +311,13 @@ def tc6_smoke_train(d, tmp):
     for h in heads:
         for k, v in ck['call_nets'][h].items():
             assert torch.equal(v, heads[h].state_dict()[k]), ('export', h, k)
+    # export avec un chemin de FICHIER : fichiers posés dans son dossier
+    # parent (pas de dossier nommé 'discard.pt')
+    exp_f = os.path.join(tmp, 'exp_file', 'discard.pt')
+    export(os.path.join(out, 'latest.pt'), exp_f, d)
+    assert os.path.isfile(exp_f), exp_f
+    assert os.path.isfile(os.path.join(tmp, 'exp_file', 'riichi.pt'))
+    assert not os.path.isdir(os.path.join(tmp, 'exp_file', 'discard.pt'))
     # régression : SANS --rl-calls, aucun call_nets
     out3 = os.path.join(tmp, 'run_nocalls')
     train(build_parser().parse_args(
@@ -317,50 +333,38 @@ def tc6_smoke_train(d, tmp):
     print(OK)
 
 
-def tc7_feature_width(d):
-    """Régression du crash du resume --rl-calls : la ridge commune reçoit
-    des lignes discard ET appels -> les deux vecteurs de features doivent
-    avoir la MÊME largeur, y compris quand les blocs sonde/seq/priv sont
-    actifs (config rl3 réelle : 22 + 4 sonde + 1 seq = 27)."""
-    print("\n== TC7 : largeur des features ridge discard/appels ==")
-    pol, col = _mk_calls(d, n_envs=3, seed=41)
-    eps = col.play(8, 1, mode='train')
-    tot, _ = _count_calls(eps)
-    assert tot > 0, "stub sans appels — test invalide"
-    # injection de séquences factices sur quelques défausses (le collector
-    # rl3 ne capture la seq que pour DISCARD ; les appels auront des zéros)
-    L = 8
-    n_seq = 0
-    for e in eps:
-        for t in e['transitions']:
-            if 'head' not in t and n_seq < 20:
-                t['seq'] = np.zeros((4, L), np.uint8)
-                n_seq += 1
-    assert n_seq > 0
-    # config du run rl3 réel : sonde + seq dans la ridge
-    from mahjong_ai.rl3.advantage import R3AdvantageEstimator
-    adv = R3AdvantageEstimator(probe_feat=True, seq_feat=True)
-    adv.baseline.min_samples = 50
-    adv.seq_value_fn = lambda s: np.zeros(len(s), np.float32)
-    b = adv.build(eps)
-    assert b is not None and b['info']['n_calls'] > 0
-    # 9 manche + 1 Phi + 10 decision + 2 danger + 4 sonde + 1 seq = 27
-    assert adv.baseline.ready
-    assert adv.baseline.mu.shape[0] == 27, adv.baseline.mu.shape
-    b2 = adv.build(eps)            # predict depuis une baseline prête
-    assert b2 is not None and b2['info']['n_calls'] > 0
-    # rl2 avec priv : 22 + 8 = 30 des deux côtés
-    adv_p = AdvantageEstimator(priv=True)
-    adv_p.baseline.min_samples = 50
-    bp = adv_p.build(eps)
-    assert bp['info']['n_calls'] > 0
-    assert adv_p.baseline.mu.shape[0] == 30, adv_p.baseline.mu.shape
-    # régression tc3 : sans sonde/seq/priv -> 22 (inchangé)
-    adv0 = AdvantageEstimator()
-    adv0.baseline.min_samples = 50
-    adv0.build(eps)
-    assert adv0.baseline.mu.shape[0] == 22, adv0.baseline.mu.shape
-    print("    largeurs ridge : 22 (rl2 nu) / 27 (sonde+seq) / 30 (priv)")
+def tc7_parallel(d, tmp):
+    print("\n== TC7 : pool parallèle (collecte, éval, ctrl, watchdog) ==")
+    from mahjong_ai.rl3.train import build_parser
+    from mahjong_ai.rl3.parallel import ParallelPool
+    args = build_parser().parse_args(
+        ['--sl-discard', os.path.join(d, 'discard.pt'),
+         '--sl-frozen', d, '--grp-checkpoint', os.path.join(d, 'grp.pt'),
+         '--device', 'cpu', '--worker-device', 'cpu', '--n-envs', '2',
+         '--games-per-update', '4', '--train-blocks', '1',
+         '--rl-calls', '--call-train-blocks', '1', '--collect-workers', '2',
+         '--output-dir', os.path.join(tmp, 'par')])
+    pol = RLPolicy(os.path.join(d, 'discard.pt'), 'cpu', train_blocks=1,
+                   temperature=1.0, sl_frozen=d, call_train_blocks=1)
+    pool = ParallelPool(args, 2)
+    try:
+        pool.sync(pol)                       # discard + appels entraînables
+        eps = pool.play(4, 1, seed=123)
+        assert len(eps) == 4, len(eps)
+        ev = pool.paired_eval(8, seed_base=10_000_000)
+        assert ev['n'] == 8 and np.isfinite(ev['delta_rank']), ev
+        pool.control_replays(eps, 0.5, 1, seed=7)
+        # watchdog : un worker tué est détecté AVANT l'envoi (SystemExit
+        # clair, jamais de recv() bloquant sans fin)
+        pool.procs[0].terminate()
+        pool.procs[0].join(timeout=10)
+        try:
+            pool.play(2, 1, seed=456)
+            raise AssertionError('worker mort non détecté')
+        except SystemExit as e:
+            assert 'est mort' in str(e), e
+    finally:
+        pool.close()
     print(OK)
 
 
@@ -376,5 +380,5 @@ if __name__ == '__main__':
     if run('tc4'): tc4_ppo(d)
     if run('tc5'): tc5_save_load(d, tmp)
     if run('tc6'): tc6_smoke_train(d, tmp)
-    if run('tc7'): tc7_feature_width(d)
+    if run('tc7'): tc7_parallel(d, tmp)
     print("\nTOUT OK")

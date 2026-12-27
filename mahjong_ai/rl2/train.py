@@ -137,7 +137,8 @@ def build_parser():
     p.add_argument('--rollback-sigma', type=float, default=2.0)
     p.add_argument('--max-strikes', type=int, default=3)
     p.add_argument('--final-export', default=None,
-                   help="dossier où exporter le best au format SL")
+                   help="dossier où exporter le best au format SL (tolère "
+                        "un chemin de fichier .../discard.pt)")
     # [RL3] signaux privilégiés : baseline informée + tâches auxiliaires
     p.add_argument('--priv-baseline', action='store_true',
                    help="capture l'état caché du simulateur (mains/attentes "

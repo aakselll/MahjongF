@@ -135,6 +135,14 @@ def build_parser():
                    help="blocs résiduels entraînés PAR tête d'appel (défaut "
                         "= --train-blocks ; 0 = tête binaire seule ; -1 = "
                         "tronc entier)")
+    p.add_argument('--export-every', type=int, default=0,
+                   help="> 0 : aperçu périodique tous les N updates — "
+                        "export du LATEST au format SL (discard.pt + "
+                        "riichi/chow/pong/kong.pt) dans le dossier d'export "
+                        "(--final-export ou <output-dir>/export), sans "
+                        "attendre la 1re éval positive ni la fin du run ; "
+                        "0 = off (les têtes restent visibles dans "
+                        "latest.pt via la clé call_nets)")
     return p
 
 
@@ -250,6 +258,18 @@ def _train(args):
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
+
+    # [RL3-calls] dossier d'export SL : --final-export accepte un dossier OU
+    # un chemin de fichier (.../export/discard.pt) ; defaut <output>/export.
+    if args.final_export and args.final_export.endswith('.pt'):
+        args.final_export = os.path.dirname(args.final_export) or '.'
+    export_dir = args.final_export or os.path.join(args.output_dir, 'export')
+
+    def do_export(ckpt_path, tag):
+        try:
+            export(ckpt_path, export_dir, args.sl_frozen)
+        except Exception as e:
+            print(f"[export] échec ({tag}) : {e}", flush=True)
 
     use_aux = args.aux_weight > 0
     use_priv = args.priv_baseline or use_aux
@@ -400,6 +420,11 @@ def _train(args):
                     d_b = float(ck_b.get('delta_rank', 0.0))
                     if d_b >= best_delta:
                         best_sd = dict(ck_b['policy'])
+                        # [RL3-calls] best.pt porte les têtes d'appels :
+                        # les remettre dans le snapshot de rollback
+                        for h, csd in (ck_b.get('call_nets') or {}).items():
+                            for k, v in csd.items():
+                                best_sd[f'call_{h}.{k}'] = v
                         best_delta = d_b
                         resumed.append('best.pt')
                 except Exception as e:
@@ -535,6 +560,17 @@ def _train(args):
 
         if args.save_every and upd % args.save_every == 0:
             save_ck(os.path.join(args.output_dir, 'latest.pt'), step=upd)
+            # [RL3-calls] rendre visible ce que contient latest.pt : les
+            # têtes d'appels SONT dedans (clé call_nets), comme l'état Adam
+            # et rl3_state — le dossier n'affiche qu'un seul fichier, c'est
+            # normal (best.pt n'apparaît qu'à la 1re éval positive).
+            heads_s = (','.join(sorted(policy.calls))
+                       if policy.calls is not None else 'off')
+            print(f"[save] latest.pt (discard + appels [{heads_s}] + Adam "
+                  f"+ état de reprise)", flush=True)
+            if args.export_every and upd % args.export_every == 0:
+                do_export(os.path.join(args.output_dir, 'latest.pt'),
+                          'aperçu latest')
 
         if upd % args.eval_every == 0:
             if pool is not None:
@@ -577,10 +613,18 @@ def _train(args):
                     break
             elif d > best_delta:
                 best_delta = d
-                best_sd = policy.state_dict()
+                # [RL3-calls] snapshot de rollback COMPLET : discard + têtes
+                # d'appels (l'ancien state_dict() perdait les appels -> un
+                # garde-fou ultérieur les aurait laissés à leurs poids
+                # divergés pendant que le discard revenait en arrière).
+                best_sd = policy.full_state_dict()
                 save_ck(os.path.join(args.output_dir, 'best.pt'),
                         step=upd, delta_rank=d, se=se)
                 print(f"[BEST] delta={d:+.3f} sauvegardé", flush=True)
+                # export servi dès le 1er best : discard.pt + les 4 têtes au
+                # format SL, sans attendre la fin du run (l'export final
+                # réécrira le même contenu depuis best.pt).
+                do_export(os.path.join(args.output_dir, 'best.pt'), 'best')
 
     if pool is not None:
         pool.close()

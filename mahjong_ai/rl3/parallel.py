@@ -152,9 +152,13 @@ def _print_vram_report(info, vram):
     print(f"[rl3-parallel] VRAM : {'  '.join(rows)}", flush=True)
     frees = [v[1] for v in vram if v]
     if frees and min(frees) < 0.8 * 2**30:
-        print("[rl3-parallel] ATTENTION VRAM serrée : risque d'OOM au "
-              "premier update. Réduire --collect-workers, ou lancer les "
-              "workers sur CPU : --worker-device cpu.", flush=True)
+        print("[rl3-parallel] ATTENTION VRAM serrée : risque d'OOM ou de "
+              "ralenti massif (paging WDDM) dès la collecte. Causes "
+              "fréquentes : des WORKERS ORPHELINS d'un run précédent tué "
+              "tiennent encore la VRAM (fermer le run courant, vérifier le "
+              "Gestionnaire des tâches -> python.exe résiduels, relancer), "
+              "ou simplement trop de --collect-workers (réduire, ou lancer "
+              "les workers sur CPU : --worker-device cpu).", flush=True)
 
 
 class ParallelPool:
@@ -203,14 +207,43 @@ class ParallelPool:
                 f"réduire --collect-workers, ou lancer les workers sur CPU "
                 f"avec --worker-device cpu.")
 
-    def _recv_raw(self, w):
-        try:
-            return self.conns[w].recv()
-        except EOFError:
-            raise SystemExit(self._dead_msg(w)) from None
+    def _check_alive(self):
+        """Avant tout envoi : un worker déjà mort ne lèvera jamais EOFError
+        côté recv (le send échouerait en BrokenPipeError sans diagnostic)."""
+        dead = [i for i, p in enumerate(self.procs) if not p.is_alive()]
+        if dead:
+            raise SystemExit(self._dead_msg(dead[0]))
 
-    def _recv(self, w, want):
-        msg, payload = self._recv_raw(w)
+    def _recv_raw(self, w, phase='requête'):
+        """recv avec battement de cœur : au lieu d'un recv() bloquant sans
+        fin (worker vivant mais coincé dans le driver CUDA, VRAM paginée
+        sous Windows...), poll() toutes les 3 min -> un log d'attente avec
+        l'état des processus ; worker mort -> message clair immédiat."""
+        conn = self.conns[w]
+        t0 = time.time()
+        while True:
+            if conn.poll(180.0):
+                try:
+                    return conn.recv()
+                except EOFError:
+                    raise SystemExit(self._dead_msg(w)) from None
+            dead = [i for i, p in enumerate(self.procs) if not p.is_alive()]
+            if dead:
+                raise SystemExit(self._dead_msg(dead[0]))
+            dt = time.time() - t0
+            note = ''
+            if dt > 600:
+                note = (" Ça traîne vraiment : VRAM saturée probable (paging "
+                        "WDDM) — interrompre, fermer les python.exe "
+                        "orphelins du run précédent, relancer avec "
+                        "--worker-device cpu ou moins de --collect-workers.")
+            print(f"[rl3-parallel] toujours en attente du worker {w} "
+                  f"({phase}) : {dt / 60:.0f} min, "
+                  f"{self.n_workers - len(dead)}/{self.n_workers} vivants"
+                  f"{note}", flush=True)
+
+    def _recv(self, w, want, phase='requête'):
+        msg, payload = self._recv_raw(w, phase)
         if msg != want:
             raise SystemExit(
                 f'[rl3-parallel] message inattendu du worker {w} : {msg}')
@@ -241,6 +274,7 @@ class ParallelPool:
         if seed is None:
             raise ValueError('[rl3-parallel] play() exige seed=')
         chunks = self._split(n_games)
+        self._check_alive()
         for w, (c, n_w) in enumerate(zip(self.conns, chunks)):
             if n_w:
                 c.send(('train', (n_w, int(seed) + w * 977)))
@@ -249,7 +283,7 @@ class ParallelPool:
         for w, n_w in enumerate(chunks):
             if not n_w:
                 continue
-            eps_w, stats_w = self._recv(w, 'eps')
+            eps_w, stats_w = self._recv(w, 'eps', f'collecte {n_w} parties')
             eps.extend(eps_w)
             if stats_w:
                 for k in stats:
@@ -263,6 +297,12 @@ class ParallelPool:
         """Éval appariée répartie : mêmes stats que rl2.evaluate.paired_eval."""
         n = (n_games // 4) * 4 or 4
         chunks = self._split(n)
+        self._check_alive()
+        # l'eval peut durer longtemps (800 parties, 2 côtés joués) : log de
+        # lancement + battements de cœur de _recv_raw pendant l'attente
+        print(f"[rl3-parallel] éval appariée : {n} parties réparties sur "
+              f"{self.n_workers} workers (côté candidat puis côté SL)...",
+              flush=True)
         i0 = 0
         for w, (c, n_w) in enumerate(zip(self.conns, chunks)):
             if n_w:
@@ -271,7 +311,8 @@ class ParallelPool:
         recs = []
         for w, n_w in enumerate(chunks):
             if n_w:
-                recs.extend(self._recv(w, 'eval'))
+                recs.extend(self._recv(w, 'eval',
+                                       f'éval {n_w}×2 parties'))
         return eval_stats(recs)
 
     def control_replays(self, eps, frac, learner_seats, seed):
@@ -287,6 +328,7 @@ class ParallelPool:
         t0 = time.time()
         jobs = [(e['seed'], e['learners'], e.get('opps') or {}) for e in sel]
         chunks = self._split(k)
+        self._check_alive()
         i = 0
         for w, (c, n_w) in enumerate(zip(self.conns, chunks)):
             if n_w:
@@ -295,7 +337,10 @@ class ParallelPool:
         replays = []
         for w, n_w in enumerate(chunks):
             if n_w:
-                replays.extend(self._recv(w, 'eps'))
+                # le worker renvoie ('eps', (eps, stats)) : dépaqueter le
+                # tuple (les replays ctrl n'ont pas de stats de sonde)
+                eps_w, _ = self._recv(w, 'eps', f'ctrl {n_w} replays')
+                replays.extend(eps_w)
         by_seed = {r['seed']: r for r in replays}
         for e in sel:
             r = by_seed.get(e['seed'])
