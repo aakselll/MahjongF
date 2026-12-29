@@ -1,0 +1,265 @@
+"""Collecte self-play MIAI : rollout multiprocess avec cache KV par siège.
+
+Chaque worker charge UNE copie de la politique FTT et joue des parties
+complètes (GameEnv tonpuu) : 4 sièges inter-leavés, chacun avec son
+SeatRecorder (grille de tokens) et son cache KV — réinitialisés à chaque
+manche (fragments = manches, frontière d'épisode papier FTT).
+
+Décisions :
+  * DISCARD -> 34 candidats (head MAIN) ; RIICHI/CHOW/PONG/KONG -> head
+    GLOBAL (2 ou 4 candidats) ; RON -> toujours oui, jamais de ligne ;
+  * la ligne de transition stocke head_id, action, avail_weights paddé
+    A=34, avail_probs (collecte), tokens/masque du pas ;
+  * récompense terminale par fragment : paiements de manche (4 joueurs) +
+    uma de placement à la fin de partie (profil mikiri_b par défaut),
+    gamma=1.0 (récompense terminale non escomptée, papier FTT).
+
+Le mapping sièges du moteur (interne vs réel, dealer en rotation) est
+géré explicitement : tout l'espace de tokens est INTERNE (cohérent),
+les paiements/scores sont convertis.
+"""
+from __future__ import annotations
+
+import multiprocessing as mp
+import os
+import time
+
+import numpy as np
+import torch
+
+from mahjong_ai.envs.multi_agent import (DISCARD, PONG, CHOW, KONG, RIICHI,
+                                         RON)
+from mahjong_ai.miai.fields import SeatRecorder, read_engine_state
+from mahjong_ai.miai.model import (A_MAX, N_PLAYERS, HEAD_DISCARD,
+                                   HEAD_RIICHI, HEAD_CHOW, HEAD_PONG,
+                                   HEAD_KONG, MIAIConfig, load_agent_checkpoint)
+
+_HORIZON = 48        # décisions max d'un siège dans une manche
+
+
+# ------------------------------------------------------------------ worker -- #
+_W = {'agent': None, 'cfg': None}
+
+
+def _worker_init(policy_path: str, device: str = 'cpu') -> None:
+    torch.set_num_threads(1)
+    cfg, agent, _ = load_agent_checkpoint(policy_path, device=device)
+    agent.eval()
+    _W['agent'], _W['cfg'] = agent, cfg
+
+
+def _masked_sample(logits: np.ndarray, mask: np.ndarray,
+                   temperature: float, rng: np.random.Generator
+                   ) -> tuple[int, np.ndarray, np.ndarray]:
+    """softmax masqué -> (action, probs complètes, masque paddé)."""
+    logits = np.asarray(logits, dtype=np.float64)
+    mask = (np.asarray(mask, dtype=np.float32) > 0.5).astype(np.float64)
+    z = logits / max(temperature, 1e-6)
+    z = np.where(mask > 0, z, -1e10)
+    z = z - z[mask > 0].max() if (mask > 0).any() else z
+    e = np.exp(z) * mask
+    probs = e / e.sum()
+    a = int(rng.choice(len(probs), p=probs))
+    return a, probs.astype(np.float32), mask.astype(np.float32)
+
+
+def _action_space(at: int, logits_d: np.ndarray, logits_c: np.ndarray):
+    """(logits candidats, head_id, n_candidats) pour un type de requête."""
+    if at == DISCARD:
+        return logits_d, HEAD_DISCARD, 34
+    if at == CHOW:
+        return logits_c[:4], HEAD_CHOW, 4
+    if at == RIICHI:
+        return logits_c[:2], HEAD_RIICHI, 2
+    if at == PONG:
+        return logits_c[:2], HEAD_PONG, 2
+    if at == KONG:
+        return logits_c[:2], HEAD_KONG, 2
+    raise ValueError(f"type de requête sans décision: {at}")
+
+
+def play_games(n_games: int, *, seed: int = 0, temperature: float = 1.0,
+               horizon: int = _HORIZON, reward_mode: str = 'round',
+               payment_scale: float = 1.0, uma=(0.045, 0.015, -0.015,
+                                                -0.045),
+               uma_scale: float = 1.0) -> tuple[list[dict], list[dict]]:
+    """Joue des parties self-play -> (fragments, résumés de partie).
+
+    Un fragment = {tokens, slot_mask, head_ids, avail_weights, avail_probs,
+    action_taken, rewards, player_ids, num_steps, game_id, round_no, seat}."""
+    agent: MIAIAgent = _W['agent']          # noqa: F821
+    cfg: MIAIConfig = _W['cfg']             # noqa: F821
+    rng = np.random.default_rng(seed)
+    uma = np.asarray(uma, dtype=np.float32)
+
+    fragments: list[dict] = []
+    summaries: list[dict] = []
+
+    for gi in range(n_games):
+        from mahjong_ai.training.game_env import GameEnv, PredictorHolder
+        g = GameEnv(seed=int(rng.integers(0, 2 ** 31 - 1)),
+                    predictor_holder=PredictorHolder(), game_log_buffer=None,
+                    n_rounds=4, game_format='tonpuu', compute_lookahead=False)
+        agent.init_rollout(n_seats=4, device='cpu')
+        game_frags: list[dict] = []
+        round_no = 0
+        game_done = False
+
+        while not game_done:
+            round_no += 1
+            mapping = g._seat_mapping()          # interne -> réel
+            agent.reset_rollout()
+            recorders = [SeatRecorder(s) for s in range(4)]
+            frags = {s: [] for s in range(4)}
+            req = g.reset_round()
+
+            while req is not None:
+                seat_real = int(req['seat'])
+                seat = mapping.index(seat_real)  # espace interne
+                at = int(req['action_type'])
+
+                if at == RON:
+                    res = g.step(1)              # toujours ron
+                    if res.get('round_done'):
+                        break
+                    req = res['next_request']
+                    continue
+
+                st = read_engine_state(g.round_env, seat)
+                # scores internes depuis game_scores (référence fiable)
+                st['scores'] = [float(g.game_scores[mapping[i]])
+                                for i in range(4)]
+                st['round_idx'] = max(0, int(g.round_num) - 1)
+                st['honba'] = int(g.honba)
+                st['kyoutaku'] = int(g.kyoutaku)
+                rec = recorders[seat]
+                rec.observe_and_record(**st)
+                tokens_step, mask_step = rec.last_step()
+
+                logits_d, logits_c = agent.step_seat(
+                    seat, tokens_step, mask_step, temperature=temperature)
+                cand_logits, head_id, n_cand = _action_space(
+                    at, logits_d, logits_c)
+                req_mask = np.asarray(req['mask'], dtype=np.float32).reshape(-1)
+                if req_mask.shape[0] != n_cand:
+                    req_mask = np.zeros(n_cand, np.float32)
+                    req_mask[:len(req['mask'])] = np.asarray(req['mask'],
+                                                             np.float32)
+                action, probs, legal = _masked_sample(
+                    cand_logits[:n_cand], req_mask, temperature, rng)
+
+                weights_pad = np.zeros(A_MAX, np.float32)
+                weights_pad[:n_cand] = legal[:n_cand]
+                probs_pad = np.zeros(A_MAX, np.float32)
+                probs_pad[:n_cand] = probs[:n_cand]
+                frags[seat].append({
+                    'tokens': tokens_step.astype(np.int32),
+                    'slot_mask': mask_step.astype(np.float32),
+                    'head_id': head_id,
+                    'avail_weights': weights_pad,
+                    'avail_probs': probs_pad,
+                    'action': action,
+                })
+
+                res = g.step(action)
+                if res.get('round_done'):
+                    break
+                req = res['next_request']
+
+            # ---- fin de manche : paiements -> récompense terminale ----
+            if res is None or not res.get('round_done', False):
+                break                       # garde anti-boucle
+            pay = np.zeros(N_PLAYERS, np.float32)
+            raw = res.get('raw_round_rewards', {}) or {}
+            for p in range(4):
+                pay[p] = float(raw.get(p, 0.0)) * payment_scale
+            if reward_mode == 'place':
+                pay[:] = 0.0
+            for s in range(4):
+                if frags[s]:
+                    n = len(frags[s])
+                    rows = frags[s]
+                    rewards = np.zeros((n, N_PLAYERS), np.float32)
+                    rewards[-1] = pay
+                    game_frags.append({
+                        'tokens': np.stack([r['tokens'] for r in rows]),
+                        'slot_mask': np.stack([r['slot_mask'] for r in rows]),
+                        'head_ids': np.asarray([r['head_id'] for r in rows],
+                                               np.int8),
+                        'avail_weights': np.stack(
+                            [r['avail_weights'] for r in rows]),
+                        'avail_probs': np.stack([r['avail_probs'] for r in rows]),
+                        'action_taken': np.asarray([r['action'] for r in rows],
+                                                   np.int16),
+                        'rewards': rewards,
+                        'player_ids': np.full(n, s, np.int8),
+                        'num_steps': n,
+                        'game_id': gi, 'round_no': round_no, 'seat': s,
+                    })
+            game_done = bool(res.get('game_done', False))
+            if not game_done:
+                req = g.reset_round()
+            res = None
+
+        # ---- fin de partie : uma de placement sur la DERNIÈRE manche ----
+        ranks = g._current_ranks()
+        if game_frags:
+            uma_vec = np.zeros(N_PLAYERS, np.float32)
+            for p in range(4):
+                uma_vec[p] = uma[ranks[p] - 1] * uma_scale
+            last_by_seat = {}
+            for fr in game_frags:
+                if reward_mode == 'place':
+                    fr['rewards'][:] = 0.0
+                last_by_seat[fr['seat']] = fr
+            for s, fr in last_by_seat.items():
+                fr['rewards'][-1] += uma_vec
+        fragments.extend(game_frags)
+
+        scores = [float(x) for x in g.game_scores]
+        summaries.append({'game_id': gi, 'ranks': [int(r) for r in ranks],
+                          'scores': scores,
+                          'end_reason': g.end_reason,
+                          'rounds': round_no,
+                          'mean_rank': float(np.mean(ranks))})
+
+    for fr in fragments:
+        if fr['num_steps'] > horizon:
+            raise RuntimeError(f"fragment {fr['num_steps']} pas > horizon "
+                               f"{horizon} — augmenter --horizon")
+    return fragments, summaries
+
+
+def rollout_games(policy_path: str, n_games: int, *, workers: int, seed: int,
+                  temperature: float, horizon: int, reward_mode: str,
+                  payment_scale: float, uma, uma_scale: float
+                  ) -> tuple[list[dict], list[dict]]:
+    """Rollout parallèle : Pool de workers (spawn-safe Windows), seed
+    décalé par worker. Repli mono-processus si workers <= 1."""
+    if workers <= 1:
+        _worker_init(policy_path)
+        return play_games(n_games, seed=seed, temperature=temperature,
+                          horizon=horizon, reward_mode=reward_mode,
+                          payment_scale=payment_scale, uma=uma,
+                          uma_scale=uma_scale)
+    per = max(1, n_games // workers)
+    counts = [per] * workers
+    counts[0] += n_games - per * workers
+    args = [(policy_path, 'cpu')] * workers
+    with mp.get_context('spawn').Pool(
+            processes=workers, initializer=_worker_init, initargs=args) as pool:
+        jobs = [pool.apply_async(play_games, kwds=dict(
+            n_games=c, seed=seed + 1000 * w, temperature=temperature,
+            horizon=horizon, reward_mode=reward_mode,
+            payment_scale=payment_scale, uma=tuple(uma),
+            uma_scale=uma_scale)) for w, c in enumerate(counts)]
+        fragments: list[dict] = []
+        summaries: list[dict] = []
+        for j in jobs:
+            fr, sm = j.get()
+            fragments.extend(fr)
+            summaries.extend(sm)
+    return fragments, summaries
+
+
+__all__ = ["rollout_games", "play_games", "_HORIZON"]

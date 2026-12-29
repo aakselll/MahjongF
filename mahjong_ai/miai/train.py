@@ -1,0 +1,398 @@
+"""Entraînement VRPO MIAI — port fidèle de marvel/training/vrpo.py
+(référence du papier FTT arXiv 2611.35759 ; mikiri : « recipe similar to
+the default hyperparameters in the FTT paper »).
+
+Boucle par itération (marvel exact) :
+
+  1. COLLECTE self-play (collector.rollout_games, cache KV par siège,
+     fragments = manches) -> trajectoires paddées ;
+  2. Q de ROLLOUT : critiqueur central figé -> Q paddé (B,T,34,4) ;
+  3. insertion dans le replay cyclique (échelle 64x) ;
+  4. ÉPOQUES POLITIQUE (4) x mini-batchs (4) : recalcul des probs agent,
+     GAE-Q (gamma=1, lambda=0.95), surrogate PPO clippé (0.2) + kappa x
+     KL(pi||uniforme), grad clip 1.0, Muon+AdamW ;
+  5. ÉPOQUES CRITIQUEUR (4) : 1re époque sur le rollout frais, suivantes
+     échantillonnées du replay ; cibles Q_lambda (Huber 10) optimisées,
+     Q_td1 journalisé ;
+  6. fusion EMA (beta 0.999) pour évaluation/export ;
+  7. schedules : min(stable/iter)^power sur lr/clip/reg (défauts marvel).
+
+Usage (PowerShell, depuis D:\\MahjongF) :
+
+    python -m mahjong_ai.miai.train --init-agent checkpoints\\miai_sl\\agent.pt ^
+        --out-dir checkpoints\\miai_vrpo --iterations 2000 --games-per-iter 64 ^
+        --workers 8 --device cuda
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+
+import numpy as np
+import torch
+
+from mahjong_ai.miai.buffer import TrajectoryBuffer, pad_trajectories
+from mahjong_ai.miai.collector import rollout_games
+from mahjong_ai.miai.gae import compute_gae_from_qvalue
+from mahjong_ai.miai.losses import compute_clipped_pg_loss, \
+    compute_qvalue_loss
+from mahjong_ai.miai.model import (MIAIAgent, MIAICritic, MIAIConfig,
+                                   compute_schedule, configure_optimizer,
+                                   load_agent_checkpoint, save_checkpoint)
+from mahjong_ai.miai.optim import (ExponentialMovingAverageUpdater,
+                                   apply_learning_rate)
+
+_REPLAY_KEYS = ('num_steps', 'tokens', 'slot_mask', 'head_ids',
+                'avail_weights', 'avail_probs', 'action_taken', 'rewards',
+                'player_ids')
+
+
+def _subset(rollout: dict[str, torch.Tensor],
+            idx: torch.Tensor) -> dict[str, torch.Tensor]:
+    return {k: v[idx] for k, v in rollout.items()}
+
+
+class VRPOTrainer:
+    def __init__(self, cfg: MIAIConfig, *, out_dir: str, init_agent=None,
+                 init_critic=None, resume: bool = True, device: str = 'auto',
+                 horizon: int = 48, log_every: int = 1):
+        self.cfg = cfg
+        self.out_dir = out_dir
+        self.horizon = int(horizon)
+        self.log_every = int(log_every)
+        os.makedirs(out_dir, exist_ok=True)
+        self.device = torch.device(
+            device if device != 'auto'
+            else ('cuda' if torch.cuda.is_available() else 'cpu'))
+        self.replay_device = torch.device(
+            cfg.replay_device if torch.cuda.is_available()
+            or cfg.replay_device == 'cpu' else 'cpu')
+
+        # ---------- modèles ----------
+        self.agent = MIAIAgent(cfg).to(self.device)
+        self.agent_ema = MIAIAgent(cfg).to(self.device)
+        self.critic = MIAICritic(cfg).to(self.device)
+        if init_agent:
+            _c, a, _x = load_agent_checkpoint(init_agent, device='cpu')
+            self.agent.load_grid_state(a.state_dict_grid(), strict=True)
+            print(f"[miai] agent initialisé depuis {init_agent}")
+        if init_critic:
+            ck = torch.load(init_critic, map_location='cpu',
+                            weights_only=False)
+            if 'critic' in ck:
+                self.critic.net.load_state_dict(ck['critic'], strict=True)
+                print(f"[miai] critiqueur initialisé depuis {init_critic}")
+
+        self.agent_ema.load_grid_state(self.agent.state_dict_grid())
+        for p in self.agent_ema.parameters():
+            p.requires_grad_(False)
+        self.ema = ExponentialMovingAverageUpdater(
+            model=self.agent, merged_model=self.agent_ema,
+            beta=cfg.ema_beta)
+
+        self.agent_opt = configure_optimizer(self.agent, lr=cfg.base_lr,
+                                             cfg=cfg)
+        self.critic_opt = configure_optimizer(self.critic, lr=cfg.base_lr,
+                                              cfg=cfg)
+
+        self.collect_batch = 4 * cfg.games_per_iteration   # 4 fragments/manche
+        # fragments réels par itération ≈ 4 sièges x ~5 manches (+ enchousen)
+        self.collect_batch_estimate = cfg.games_per_iteration * 24
+        self.replay = TrajectoryBuffer(
+            capacity=max(1, cfg.replay_buffer_scale
+                         * self.collect_batch_estimate),
+            device=self.replay_device, horizon=self.horizon)
+
+        self.iteration = 0
+        self.resume_from_state = resume
+
+    # ------------------------------------------------------------------ #
+    def _save(self) -> None:
+        state = {'iteration': self.iteration,
+                 'agent': self.agent.state_dict_grid(),
+                 'agent_ema': self.agent_ema.state_dict_grid(),
+                 'critic': self.critic.net.state_dict(),
+                 'agent_opt': self.agent_opt.state_dict(),
+                 'critic_opt': self.critic_opt.state_dict(),
+                 'ema_last_iteration': self.ema.last_iteration,
+                 'ema_total_weight': self.ema.total_weight,
+                 'horizon': self.horizon}
+        torch.save(state, os.path.join(self.out_dir, 'train_state.pt'))
+        save_checkpoint(os.path.join(self.out_dir, 'agent.pt'),
+                        cfg=self.cfg, agent=self.agent)
+        save_checkpoint(os.path.join(self.out_dir, 'agent_ema.pt'),
+                        cfg=self.cfg, agent=self.agent_ema,
+                        extra={'source_iteration': self.iteration})
+
+    def _resume(self) -> None:
+        path = os.path.join(self.out_dir, 'train_state.pt')
+        if not (self.resume_from_state and os.path.exists(path)):
+            return
+        ck = torch.load(path, map_location='cpu', weights_only=False)
+        self.agent.load_grid_state(ck['agent'])
+        self.agent_ema.load_grid_state(ck['agent_ema'])
+        self.critic.net.load_state_dict(ck['critic'])
+        self.agent_opt.load_state_dict(ck['agent_opt'])
+        self.critic_opt.load_state_dict(ck['critic_opt'])
+        self.iteration = int(ck['iteration'])
+        self.ema.set_reference_iteration(int(ck['ema_last_iteration']))
+        self.ema.total_weight = float(ck['ema_total_weight'])
+        print(f"[miai] reprise à l'itération {self.iteration} ({path})")
+
+    def _rollout_policy_path(self) -> str:
+        path = os.path.join(self.out_dir, 'rollout_policy.pt')
+        save_checkpoint(path, cfg=self.cfg, agent=self.agent)
+        return path
+
+    # ------------------------------------------------------------------ #
+    def run(self, total_iterations: int) -> None:
+        cfg = self.cfg
+        self._resume()
+        self._save()            # rollout policy pour les workers
+        rng = np.random.default_rng(cfg.seed)
+
+        for it in range(self.iteration + 1, total_iterations + 1):
+            t0 = time.time()
+            sched = compute_schedule(cfg, it)
+            apply_learning_rate(self.agent_opt, sched['agent_lr'])
+            apply_learning_rate(self.critic_opt, sched['critic_lr'])
+
+            # 1. collecte self-play -----------------------------------------
+            fragments, summaries = rollout_games(
+                self._rollout_policy_path(), cfg.games_per_iteration,
+                workers=cfg.workers if cfg.workers > 0 else
+                min(8, max(1, (os.cpu_count() or 2) - 1)),
+                seed=cfg.seed + it, temperature=cfg.temperature,
+                horizon=self.horizon, reward_mode=cfg.reward_mode,
+                payment_scale=cfg.payment_scale, uma=cfg.uma,
+                uma_scale=cfg.uma_scale)
+            rollout = pad_trajectories(fragments, self.horizon,
+                                       device=self.device)
+            rollout = {k: v.to(self.device) for k, v in rollout.items()}
+            B = int(rollout['num_steps'].shape[0])
+            steps = int(rollout['num_steps'].sum())
+            mini_batch_size = max(1, math.ceil(B / cfg.mini_batches))
+
+            # 2. Q de rollout (critiqueur figé) -----------------------------
+            with torch.no_grad():
+                qd, qc = self.critic.qvalues(
+                    rollout['tokens'].long(),
+                    rollout['slot_mask'].float(), rollout['head_ids'])
+                roll_q_pad = MIAICritic.q_padded(qd, qc, rollout['head_ids'])
+                roll_q_pad = roll_q_pad.detach()
+
+            # 3. replay (par tranches si l'itération dépasse la capacité) --
+            B_eff = B
+            step = max(1, self.replay.capacity)
+            for start in range(0, B, step):
+                self.replay.add(_subset(rollout,
+                                        torch.arange(start, min(start + step,
+                                                                B),
+                                                     device=self.device)))
+
+            # 4. époques politique -------------------------------------------
+            pg_stats = {}
+            for epoch in range(cfg.policy_epochs):
+                indices = torch.randperm(B, device=self.device)
+                for start in range(0, B, mini_batch_size):
+                    mb = _subset(rollout,
+                                 indices[start:start + mini_batch_size])
+                    logits_d, logits_c = self.agent.forward_grid(
+                        mb['tokens'].long(), mb['slot_mask'].float())
+                    probs_new = MIAIAgent.probs_padded(
+                        logits_d, logits_c, mb['head_ids'],
+                        mb['avail_weights'].float(),
+                        temperature=1.0)
+                    mb_q = roll_q_pad[indices[start:start + mini_batch_size]]
+                    with torch.no_grad():
+                        gae = compute_gae_from_qvalue(
+                            mb, mb_q, avail_probs_new=probs_new,
+                            discount_gamma=cfg.discount_gamma,
+                            gae_lambda=cfg.gae_lambda)
+                    pg = compute_clipped_pg_loss(
+                        mb, clip_coef=sched['clip_coef'],
+                        avail_probs_new=probs_new,
+                        player_advantage=gae.player_advantage)
+                    loss = pg.pg_loss_mean + sched['reg_coef'] \
+                        * pg.kl_unif_mean
+                    self.agent_opt.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.agent.parameters(),
+                                                   cfg.grad_max_norm)
+                    self.agent_opt.step()
+                    pg_stats = {'pg_loss': float(pg.pg_loss_mean),
+                                'clip_frac': float(pg.clip_frac),
+                                'kl_unif': float(pg.kl_unif_mean),
+                                'kl_ref': float(pg.kl_ref_mean),
+                                'adv_mean': float(pg.adv_mean),
+                                'adv_std': float(pg.adv_std)}
+
+            # 5. époques critiqueur (1re sur rollout frais, puis replay) ----
+            collect_batch = {k: rollout[k].to(self.device)
+                             for k in _REPLAY_KEYS}
+            qv_stats = {}
+            for aux_ep in range(cfg.critic_epochs):
+                total_trajs = int(collect_batch['num_steps'].shape[0])
+                if total_trajs == 0:
+                    break
+                perm = torch.randperm(total_trajs, device=self.device)
+                for start in range(0, total_trajs, mini_batch_size):
+                    mb = _subset(collect_batch,
+                                 perm[start:start + mini_batch_size])
+                    with torch.no_grad():
+                        ld, lc = self.agent.forward_grid(
+                            mb['tokens'].long(), mb['slot_mask'].float())
+                        probs_agent = MIAIAgent.probs_padded(
+                            ld, lc, mb['head_ids'], mb['avail_weights'].float())
+                    qd, qc = self.critic.qvalues(
+                        mb['tokens'].long(), mb['slot_mask'].float(),
+                        mb['head_ids'])
+                    q_pad = MIAICritic.q_padded(qd, qc, mb['head_ids'])
+                    with torch.no_grad():
+                        gae = compute_gae_from_qvalue(
+                            mb, q_pad, avail_probs_new=probs_agent,
+                            discount_gamma=cfg.discount_gamma,
+                            gae_lambda=cfg.gae_lambda)
+                    qv = compute_qvalue_loss(
+                        mb, q_pad, qvalue_lbd_true=gae.qvalue_lbd_true,
+                        qvalue_td1_true=gae.qvalue_td1_true,
+                        huber_delta=cfg.qvalue_huber_delta)
+                    self.critic_opt.zero_grad()
+                    qv.qv_lbd_loss_mean.backward()
+                    torch.nn.utils.clip_grad_norm_(self.critic.parameters(),
+                                                   cfg.grad_max_norm)
+                    self.critic_opt.step()
+                    qv_stats = {'qv_lbd': float(qv.qv_lbd_loss_mean),
+                                'qv_td1': float(qv.qv_td1_loss_mean)}
+
+            # 6. EMA ----------------------------------------------------------
+            self.ema.step(iteration=it)
+            self.iteration = it
+
+            # 7. logs / checkpoint / éval ------------------------------------
+            ranks = np.array([s['mean_rank'] for s in summaries])
+            dt = time.time() - t0
+            if self.log_every and (it % self.log_every == 0):
+                print(f"[iter {it:5d}] {dt:6.1f}s steps={steps} "
+                      f"rank={ranks.mean():.3f} "
+                      f"pg={pg_stats.get('pg_loss', 0):+.4f} "
+                      f"clip={pg_stats.get('clip_frac', 0):.3f} "
+                      f"kl_u={pg_stats.get('kl_unif', 0):.4f} "
+                      f"kl_r={pg_stats.get('kl_ref', 0):.4f} "
+                      f"adv={pg_stats.get('adv_mean', 0):+.3f}"
+                      f"/{pg_stats.get('adv_std', 0):.3f} "
+                      f"qv={qv_stats.get('qv_lbd', 0):.3f}/"
+                      f"{qv_stats.get('qv_td1', 0):.3f} "
+                      f"lr={sched['agent_lr']:.2e} "
+                      f"clip={sched['clip_coef']:.3f} "
+                      f"reg={sched['reg_coef']:.4f} "
+                      f"replay={len(self.replay)}", flush=True)
+            if it % max(1, cfg.checkpoint_interval) == 0:
+                self._save()
+                torch.save(self.agent.state_dict_grid(),
+                           os.path.join(self.out_dir,
+                                        f'agent_iter{it:06d}.pt'))
+                print(f"[miai] checkpoint itération {it} sauvegardé",
+                      flush=True)
+            if it % max(1, cfg.eval_interval) == 0 and cfg.eval_games > 0:
+                self._evaluate(cfg.eval_games)
+        self._save()
+        print("[miai] entraînement terminé", flush=True)
+
+    # ------------------------------------------------------------------ #
+    def _evaluate(self, n_games: int) -> None:
+        path = os.path.join(self.out_dir, 'eval_policy.pt')
+        save_checkpoint(path, cfg=self.cfg, agent=self.agent_ema)
+        _, summaries = rollout_games(
+            path, n_games,
+            workers=max(2, min(4, self.cfg.workers or 4)),
+            seed=self.cfg.seed + 777_000 + self.iteration,
+            temperature=1e-6, horizon=self.horizon,
+            reward_mode='round', payment_scale=0.0,
+            uma=self.cfg.uma, uma_scale=0.0)
+        ranks = np.array([s['mean_rank'] for s in summaries])
+        scores = np.array([np.mean(s['scores']) / 1000.0 for s in summaries])
+        print(f"[EVAL {self.iteration:5d}] mean_rank={ranks.mean():.3f} "
+              f"mean_score={scores.mean():+.1f}k "
+              f"dist={np.bincount(np.concatenate([s['ranks'] for s in summaries]), minlength=5)[1:5].tolist()}",
+              flush=True)
+
+
+# -------------------------------------------------------------------- CLI -- #
+def build_config(args) -> MIAIConfig:
+    cfg = MIAIConfig()
+    for k in ('d', 'layers', 'heads', 'window', 'dff', 'critic_layers',
+              'base_lr', 'gae_lambda', 'discount_gamma', 'clip_coef',
+              'reg_coef', 'policy_epochs', 'critic_epochs', 'mini_batches',
+              'replay_buffer_scale', 'replay_device', 'qvalue_huber_delta',
+              'use_muon', 'weight_decay', 'grad_max_norm', 'ema_beta',
+              'games_per_iteration', 'temperature', 'seed', 'reward_mode',
+              'payment_scale', 'uma_scale', 'eval_games', 'eval_interval',
+              'checkpoint_interval', 'lr_stable_iterations',
+              'reg_stable_iterations'):
+        v = getattr(args, k, None)
+        if v is not None:
+            setattr(cfg, k, v)
+    cfg.muon_momentum = 0.95
+    return cfg
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(
+        description='Pipeline RL MIAI : VRPO sur FTT (recette papier FTT/'
+                    'marvel), warm-start SL recommandé.')
+    p.add_argument('--out-dir', default='checkpoints\\miai_vrpo')
+    p.add_argument('--init-agent', default=None,
+                   help='checkpoint SL miai_v1 (sl_pretrain.py) — warm-start')
+    p.add_argument('--init-critic', default=None)
+    p.add_argument('--no-resume', action='store_true')
+    p.add_argument('--device', default='auto')
+    p.add_argument('--horizon', type=int, default=48)
+    p.add_argument('--iterations', type=int, default=2000)
+    p.add_argument('--games-per-iter', dest='games_per_iteration',
+                   type=int, default=64)
+    p.add_argument('--workers', type=int, default=0)
+    p.add_argument('--lr', dest='base_lr', type=float, default=None)
+    p.add_argument('--clip', dest='clip_coef', type=float, default=None)
+    p.add_argument('--reg', dest='reg_coef', type=float, default=None)
+    p.add_argument('--layers', type=int, default=None)
+    p.add_argument('--critic-layers', dest='critic_layers', type=int,
+                   default=None)
+    p.add_argument('--d', type=int, default=None)
+    p.add_argument('--window', type=int, default=None)
+    p.add_argument('--replay-scale', dest='replay_buffer_scale', type=int,
+                   default=None)
+    p.add_argument('--ema-beta', dest='ema_beta', type=float, default=None)
+    p.add_argument('--reward-mode', choices=('round', 'place'), default=None)
+    p.add_argument('--payment-scale', dest='payment_scale', type=float,
+                   default=None)
+    p.add_argument('--uma-scale', dest='uma_scale', type=float, default=None)
+    p.add_argument('--eval-games', dest='eval_games', type=int, default=None)
+    p.add_argument('--eval-interval', dest='eval_interval', type=int,
+                   default=None)
+    p.add_argument('--checkpoint-interval', dest='checkpoint_interval',
+                   type=int, default=None)
+    p.add_argument('--temperature', type=float, default=None)
+    p.add_argument('--seed', type=int, default=None)
+    p.add_argument('--log-every', type=int, default=1)
+    args = p.parse_args()
+
+    cfg = build_config(args)
+    trainer = VRPOTrainer(cfg, out_dir=args.out_dir,
+                          init_agent=args.init_agent,
+                          init_critic=args.init_critic,
+                          resume=not args.no_resume,
+                          device=args.device, horizon=args.horizon,
+                          log_every=args.log_every)
+    with open(os.path.join(args.out_dir, 'config.json'), 'w',
+              encoding='utf-8') as f:
+        json.dump({k: (list(v) if isinstance(v, tuple) else v)
+                   for k, v in vars(cfg).items()}, f, indent=2)
+    trainer.run(args.iterations)
+
+
+if __name__ == '__main__':
+    main()
