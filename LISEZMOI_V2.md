@@ -146,8 +146,10 @@ Ne pas mélanger avec le run RL en cours (279 c).
    (données Tenhou Hôû/tonpuu existantes, LR réduit ~×0.3, ~20-30 % du
    schedule d'origine) → `sl_unified_v2\` :
    `python -m mahjong_ai.v2.convert checkpoints\sl_unified checkpoints\sl_unified_v2`
-   puis l'entraînement SL habituel en chargeant ces checkpoints convertis
-   avec in_channels=397. **Indispensable avant le RL** : avec
+   puis appliquer `sl_v2_channels.patch` au dossier `mahjong_ai/sl/`
+   (parse obs 397, cache version 3, warm-start adapté 279→397 — commande
+   complète dans LISEZMOI_SL_V2.md) et fine-tuner les 5 têtes.
+   **Indispensable avant le RL** : avec
    `train_blocks=3`, la conv1 est gelée en RL — si ses 118 colonnes
    restent à zéros (SL 279 converti sans ré-entraînement), les nouveaux
    canaux sont inertes pour toujours.

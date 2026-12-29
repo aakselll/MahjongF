@@ -27,12 +27,18 @@ import numpy as np
 
 from mahjong_ai.envs.suphx_features import N_CHANNELS
 from mahjong_ai.sl.dataset import HEAD_TO_ACTION_TYPE, SAMPLE_VERSION
+from mahjong_ai.sl.dataset import SAMPLE_VERSION_PRE_V2
+from mahjong_ai.v2.features import V2_IN_CHANNELS
 from mahjong_ai.agents.suphx_unified import HEADS
 
 N_TILES = 34
 
 
 def check_cache_meta(cache_dir):
+    """Verifie la compatibilite du cache et renvoie (shards, n_channels).
+
+    sample_version 3 -> obs 397 (canaux V2) ; 2 -> obs 279 (anciens caches).
+    """
     shard_dir = os.path.join(cache_dir, '_shards')
     meta_path = os.path.join(cache_dir, '_meta.pkl')
     if not os.path.isdir(shard_dir) or not os.path.isfile(meta_path):
@@ -42,24 +48,36 @@ def check_cache_meta(cache_dir):
             f'train_all_sl / train_policy_sl.')
     with open(meta_path, 'rb') as f:
         meta = pickle.load(f)
-    if (meta.get('n_channels') != N_CHANNELS
-            or meta.get('sample_version') != SAMPLE_VERSION):
+    ver = meta.get('sample_version')
+    if ver == SAMPLE_VERSION:
+        expected_n, expected_ch = SAMPLE_VERSION, V2_IN_CHANNELS
+    elif ver == SAMPLE_VERSION_PRE_V2:
+        expected_n, expected_ch = SAMPLE_VERSION_PRE_V2, N_CHANNELS
+    else:
+        raise RuntimeError(
+            f'Cache incompatible : sample_version={ver} inconnue '
+            f'(attendu {SAMPLE_VERSION} ou {SAMPLE_VERSION_PRE_V2}).')
+    if meta.get('n_channels') != expected_ch:
         raise RuntimeError(
             f'Cache incompatible : n_channels={meta.get("n_channels")}/'
-            f'{N_CHANNELS}, sample_version={meta.get("sample_version")}/'
-            f'{SAMPLE_VERSION}.')
+            f'{expected_ch}, sample_version={ver}/{expected_n}.')
     shards = sorted(glob.glob(os.path.join(shard_dir, 'shard_*.pkl')))
     if not shards:
         raise FileNotFoundError(f'Aucun shard dans {shard_dir}')
-    return shards
+    return shards, expected_ch
+
+
+def cache_n_channels(cache_dir):
+    """Nombre de canaux d'obs du cache (397 pour un cache V2)."""
+    return check_cache_meta(cache_dir)[1]
 
 
 def load_multitask_samples(cache_dir, caps, seed=42, verbose=True):
     """Lit tous les shards une fois ; renvoie {head: dict(obs, labels, fids,
     tonpuu)} avec au plus caps[head] echantillons par tete (reservoir)."""
-    shards = check_cache_meta(cache_dir)
+    shards, n_ch = check_cache_meta(cache_dir)
     atype_to_head = {HEAD_TO_ACTION_TYPE[h]: h for h in HEADS}
-    obs = {h: np.empty((caps[h], N_CHANNELS, N_TILES), np.uint8)
+    obs = {h: np.empty((caps[h], n_ch, N_TILES), np.uint8)
            for h in HEADS}
     lab = {h: np.empty(caps[h], np.int16) for h in HEADS}
     fid = {h: np.empty(caps[h], np.int32) for h in HEADS}

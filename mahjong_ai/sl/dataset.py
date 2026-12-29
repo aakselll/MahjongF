@@ -49,6 +49,7 @@ from torch.utils.data import Dataset, Subset
 from mahjong_ai.sl.mjai_parser import parse_mjai_zst_file, events_to_samples_all_povs
 from mahjong_ai.envs.multi_agent import DISCARD, PONG, CHOW, KONG, RIICHI
 from mahjong_ai.envs.suphx_features import N_CHANNELS
+from mahjong_ai.v2.features import V2_IN_CHANNELS
 
 
 HEAD_TO_ACTION_TYPE = {
@@ -62,7 +63,8 @@ HEAD_TO_ACTION_TYPE = {
 SHARD_SIZE = 100        # nombre de fichiers par shard
 SIG_SAMPLE = 1000       # nombre de fichiers utilises pour la signature
 LOG_INTERVAL_S = 20     # intervalle max entre deux logs de progression
-SAMPLE_VERSION = 2      # format des samples : 5-tuples avec fmt en metadata
+SAMPLE_VERSION = 3      # [V2] obs 397 canaux : 279 + 118 canaux V2
+SAMPLE_VERSION_PRE_V2 = 2   # caches precedents (obs 279) : --legacy-279
 
 # [FIX MEM] Cap par defaut : ~500k samples x 8.7KB ~ 4.4GB de RAM.
 # Les petites tetes (kong, pong, riichi) ne l'atteignent generalement pas
@@ -76,16 +78,17 @@ DEFAULT_MAX_SAMPLES = 500_000
 def _parse_one_file(task):
     """Parse UN fichier -> (file_id, samples_list_or_None, game_format).
 
-    task : tuple (file_id, path) -- 2 elements.
+    task : tuple (file_id, path) ou (file_id, path, v2_channels) -- [V2].
     Retour : tuple de 3 (file_id, samples, game_format).
     """
-    file_id, path = task
+    file_id, path = task[:2]
+    v2 = bool(task[2]) if len(task) > 2 else False
     try:
         events = parse_mjai_zst_file(path)
         if not events:
             return file_id, [], None
         # Nouvelle signature : pas de game_format=, retour = tuple
-        samples, game_format = events_to_samples_all_povs(events)
+        samples, game_format = events_to_samples_all_povs(events, v2=v2)
         out = []
         for obs, atype, action, _mask in samples:
             obs_u8 = np.clip(
@@ -246,10 +249,16 @@ class PolicyDataset(Dataset):
 
     def __init__(self, files, head_type, cache_path=None, verbose=True,
                  parse_workers=1, shard_size=SHARD_SIZE,
-                 max_samples=DEFAULT_MAX_SAMPLES):
+                 max_samples=DEFAULT_MAX_SAMPLES, v2_channels=True):
         assert head_type in HEAD_TO_ACTION_TYPE, f'Tete inconnue : {head_type}'
         self.head_type = head_type
         self.action_type = HEAD_TO_ACTION_TYPE[head_type]
+        # [V2] True (default) : obs 397 (279 + 118 canaux V2) ; False : 279
+        self.v2_channels = bool(v2_channels)
+        self.n_channels = V2_IN_CHANNELS if self.v2_channels else N_CHANNELS
+        self._expected_meta = ((self.n_channels, SAMPLE_VERSION)
+                               if self.v2_channels
+                               else (N_CHANNELS, SAMPLE_VERSION_PRE_V2))
         self._parse_workers = max(1, int(parse_workers))
         self._shard_size = max(1, int(shard_size))
         self._max_samples = max_samples
@@ -269,14 +278,19 @@ class PolicyDataset(Dataset):
         if os.path.isfile(meta_path):
             with open(meta_path, 'rb') as f:
                 meta = pickle.load(f)
-            if (meta.get('n_channels') != N_CHANNELS
-                    or meta.get('sample_version') != SAMPLE_VERSION):
+            if ((meta.get('n_channels'), meta.get('sample_version'))
+                    != self._expected_meta):
                 raise RuntimeError(
-                    f'Cache incompatible : '
-                    f'n_channels={meta.get("n_channels")}/'
-                    f'{N_CHANNELS}, sample_version='
-                    f'{meta.get("sample_version")}/{SAMPLE_VERSION}. '
-                    f'Supprimez {shard_dir}/ et {meta_path}.'
+                    f'Cache incompatible : n_channels='
+                    f'{meta.get("n_channels")}/{self._expected_meta[0]}, '
+                    f'sample_version={meta.get("sample_version")}/'
+                    f'{self._expected_meta[1]}. '
+                    + ('Ce cache est un ancien cache 279 : utilisez un '
+                       'NOUVEAU --cache-dir (ex cache/sl_tonpusen_v2) ou '
+                       '--legacy-279.'
+                       if not self.v2_channels else
+                       'Cache 279 rencontre pour un run V2 : utilisez un '
+                       'NOUVEAU --cache-dir (ex cache/sl_tonpusen_v2).')
                 )
         elif _has_shards(shard_dir):
             raise RuntimeError(
@@ -343,7 +357,7 @@ class PolicyDataset(Dataset):
             print(f'[dataset/{self.head_type}] parse sans cache '
                   f'({self._parse_workers} worker(s))...', flush=True)
         t0 = time.time()
-        tasks = [(i, path) for i, path in enumerate(files)]
+        tasks = [(i, path, self.v2_channels) for i, path in enumerate(files)]
         out = []
 
         def _maybe_trim():
@@ -406,8 +420,10 @@ class PolicyDataset(Dataset):
                 pickle.dump({
                     'signature': sig,
                     'created': time.time(),
-                    'n_channels': N_CHANNELS,
-                    'sample_version': SAMPLE_VERSION,
+                    'n_channels': self.n_channels,
+                    'sample_version': (SAMPLE_VERSION if self.v2_channels
+                                       else SAMPLE_VERSION_PRE_V2),
+                    'v2_channels': self.v2_channels,
                 }, f)
 
         if verbose:
@@ -416,7 +432,8 @@ class PolicyDataset(Dataset):
                   f'shard_size={self._shard_size}...', flush=True)
 
         t_start = time.time()
-        tasks = [(fid, files[fid]) for fid in range(start_id, end_id)]
+        tasks = [(fid, files[fid], self.v2_channels)
+                 for fid in range(start_id, end_id)]
 
         # Buffers de shard (mutables via dict)
         state = {

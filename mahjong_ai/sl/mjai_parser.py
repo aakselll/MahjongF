@@ -168,6 +168,9 @@ class GameState:
         self.river_all = [np.zeros(N_TILES, dtype=np.int32) for _ in range(4)]
         self.discard_history = [[] for _ in range(4)]
         self.riichi = [False, False, False, False]
+        # [V2] tour de declaration du riichi par siege (index dans la riviere
+        # du joueur) : permet les canaux recency_riichi / riichi_tile
+        self.riichi_turn = [None, None, None, None]
         self.dora_indicators = []
         self.wall_remaining = 70
         self.last_draw = [None, None, None, None]
@@ -249,23 +252,26 @@ def _pov_furiten(state, pov):
 
 _RW_MAP = {"E": 0, "S": 1, "W": 2, "N": 3}
 
-def build_obs(state, pov):
+def build_obs(state, pov, v2=False):
+    """Obs d'une decision pour `pov`. v2=True : concatene les 118 canaux V2
+    (mahjong_ai.v2.features) -> (397, 34). Sinon obs 279 standard."""
     round_wind = _RW_MAP.get(state.bakaze, 0)
     scores_k = [(s - 25000.0) / 1000.0 for s in state.scores]
     context = state._feature_context
+    furiten = _pov_furiten(state, pov)
 
     if context is None:
         # Fallback si pas de contexte (ne devrait pas arriver)
         context = _compute_round_context(
             {"bakaze": state.bakaze, "kyoku": state.kyoku}, 8)
 
-    return build_suphx_obs(
+    obs = build_suphx_obs(
         hands=state.hands,
         melds=state.melds,
         discards=state.discards,
         discard_hist=state.discard_history,
         riichi_flags=state.riichi,
-        furiten_flag=_pov_furiten(state, pov),
+        furiten_flag=furiten,
         dora_indicators=state.dora_indicators,
         wall_remaining=state.wall_remaining,
         scores=scores_k,
@@ -283,6 +289,38 @@ def build_obs(state, pov):
         rounds_remaining=context["rounds_remaining"],
         red_state=state.red_state(),
     )
+    if not v2:
+        return obs
+    return v2_concat(state, pov, obs, furiten)
+
+
+def v2_concat(state, pov, obs279, furiten):
+    """[V2] obs 279 -> 397 : ajoute les 118 canaux derives de l'etat complet
+    du parseur (rivières ordonnees, tours de riichi, melds + source, dora)."""
+    from mahjong_ai.v2.features import encode_from_obs, V2_IN_CHANNELS
+
+    melds = []
+    for s in range(4):
+        ms = []
+        for m in state.melds[s]:
+            tiles = [t for t in m.get('tiles', ()) if 0 <= t < N_TILES]
+            if not tiles:
+                continue
+            src = m.get('src', s)
+            ms.append((tiles, s if src is None else int(src)))
+        melds.append(ms)
+    v2ch = encode_from_obs(
+        obs279,
+        discard_hist=state.discard_history,
+        seat=pov,
+        riichi_turns=state.riichi_turn,
+        melds=melds,
+        dora_indicators=list(state.dora_indicators),
+        furiten_temp=bool(furiten),
+    )
+    out = np.concatenate([obs279, v2ch], axis=0)
+    assert out.shape[0] == V2_IN_CHANNELS, out.shape
+    return out.astype(np.float32)
 
 # ====================================================================== #
 # Labels
@@ -369,8 +407,8 @@ def _compute_pending_calls(state, discarder, tile):
             pending[s] = calls
     return pending
 
-def _extract_pov_skip(samples, state, pov, calls):
-    obs = build_obs(state, pov)
+def _extract_pov_skip(samples, state, pov, calls, v2=False):
+    obs = build_obs(state, pov, v2)
     if calls.get("ron"):
         samples.append((obs, RON, 0, np.array([1.0, 1.0], dtype=np.float32)))
         return
@@ -388,15 +426,15 @@ def _extract_pov_skip(samples, state, pov, calls):
         samples.append((obs, CHOW, 0, mask))
         return
 
-def _flush_skips(samples, state, pov, pending_calls):
+def _flush_skips(samples, state, pov, pending_calls, v2=False):
     if pov in pending_calls:
-        _extract_pov_skip(samples, state, pov, pending_calls[pov])
+        _extract_pov_skip(samples, state, pov, pending_calls[pov], v2)
 
 # ====================================================================== #
 # Conversion partie -> echantillons  [MODIFIE]
 # ====================================================================== #
 
-def events_to_samples(events, pov=0):
+def events_to_samples(events, pov=0, v2=False):
     """Extrait les echantillons pour UN point de vue.
 
     [MODIFIE] Le format est detecte automatiquement depuis le log.
@@ -421,7 +459,7 @@ def events_to_samples(events, pov=0):
 
         if ev_type in ("end_kyoku", "end_game", "ryukyoku"):
             if pending_calls:
-                _flush_skips(samples, state, pov, pending_calls)
+                _flush_skips(samples, state, pov, pending_calls, v2)
                 pending_calls = {}
                 pending_riichi_check = False
             state.pending_tile = None
@@ -460,7 +498,7 @@ def events_to_samples(events, pov=0):
             actor = ev.get("actor")
             tile = mjai_tile_to_34(ev.get("pai"))
             if pending_calls:
-                _flush_skips(samples, state, pov, pending_calls)
+                _flush_skips(samples, state, pov, pending_calls, v2)
                 pending_calls = {}
                 state.pending_tile = None
             if actor is not None and tile >= 0:
@@ -486,13 +524,13 @@ def events_to_samples(events, pov=0):
             tile = mjai_tile_to_34(ev.get("pai"))
             tsumogiri = ev.get("tsumogiri", False)
             if actor == pov:
-                obs = build_obs(state, pov)
+                obs = build_obs(state, pov, v2)
                 mask = (state.hands[pov] > 0).astype(np.float32)
                 if tile >= 0 and mask[tile] == 0:
                     mask[tile] = 1.0
                 samples.append((obs, DISCARD, tile if tile >= 0 else 0, mask))
                 if pending_riichi_check and not state.riichi[pov]:
-                    obs_r = build_obs(state, pov)
+                    obs_r = build_obs(state, pov, v2)
                     samples.append((obs_r, RIICHI, 0,
                                     np.array([1.0, 1.0], dtype=np.float32)))
                     pending_riichi_check = False
@@ -514,13 +552,14 @@ def events_to_samples(events, pov=0):
         if ev_type in ("chi", "pon", "daiminkan", "kakan", "ankan"):
             actor = ev.get("actor")
             if actor == pov:
-                obs = build_obs(state, pov)
+                obs = build_obs(state, pov, v2)
                 label = extract_labels_from_event(ev, state, pov)
                 if label is not None:
                     samples.append((obs,) + label)
             else:
                 if pov in pending_calls:
-                    _extract_pov_skip(samples, state, pov, pending_calls[pov])
+                    _extract_pov_skip(samples, state, pov,
+                                      pending_calls[pov], v2)
             pending_calls = {}
             state.pending_tile = None
             called = mjai_tile_to_34(ev.get("pai"))
@@ -562,15 +601,22 @@ def events_to_samples(events, pov=0):
                 if ev_type == "chi" and called >= 0:
                     state.melds[actor].append(
                         {"type": "chi", "tiles": sorted(consumed + [called]),
-                         "reds": meld_reds})
+                         "reds": meld_reds,
+                         # [V2] siege d'origine de la tuile appelee
+                         "src": (state.last_discarder if from_discard
+                                 else actor)})
                 elif ev_type == "pon" and called >= 0:
                     state.melds[actor].append(
                         {"type": "pon", "tiles": [called] * 3,
-                         "reds": meld_reds})
+                         "reds": meld_reds,
+                         "src": (state.last_discarder if from_discard
+                                 else actor)})
                 elif ev_type == "daiminkan" and called >= 0:
                     state.melds[actor].append(
                         {"type": "kan_open", "tiles": [called] * 4,
-                         "reds": meld_reds})
+                         "reds": meld_reds,
+                         "src": (state.last_discarder if from_discard
+                                 else actor)})
                 elif ev_type == "kakan" and called >= 0:
                     for m in state.melds[actor]:
                         if m["type"] == "pon" and m["tiles"][0] == called:
@@ -581,17 +627,20 @@ def events_to_samples(events, pov=0):
                 elif ev_type == "ankan" and consumed:
                     state.melds[actor].append(
                         {"type": "kan_closed", "tiles": [consumed[0]] * 4,
-                         "reds": meld_reds})
+                         "reds": meld_reds, "src": actor})
             continue
 
         if ev_type == "reach":
             actor = ev.get("actor")
             if actor == pov:
-                obs = build_obs(state, pov)
+                obs = build_obs(state, pov, v2)
                 samples.append((obs, RIICHI, 1,
                                 np.array([1.0, 1.0], dtype=np.float32)))
             if actor is not None:
                 state.riichi[actor] = True
+                # [V2] tour de declaration = nb de defausses avant le riichi
+                # (le tile du riichi sera rivers[s][rt] apres le dahai)
+                state.riichi_turn[actor] = len(state.discard_history[actor])
                 pending_riichi_check = False
             continue
 
@@ -615,12 +664,13 @@ def events_to_samples(events, pov=0):
             actor = ev.get("actor")
             target = ev.get("target")
             if target is not None and actor == pov and target != pov:
-                obs = build_obs(state, pov)
+                obs = build_obs(state, pov, v2)
                 samples.append((obs, RON, 1,
                                 np.array([1.0, 1.0], dtype=np.float32)))
             elif target is not None and pov in pending_calls:
                 if pending_calls[pov].get("ron"):
-                    _extract_pov_skip(samples, state, pov, pending_calls[pov])
+                    _extract_pov_skip(samples, state, pov,
+                                      pending_calls[pov], v2)
             pending_calls = {}
             state.pending_tile = None
             state.kyoutaku = 0
@@ -628,13 +678,14 @@ def events_to_samples(events, pov=0):
 
     return samples
 
-def events_to_samples_all_povs(events):
+def events_to_samples_all_povs(events, v2=False):
     """Extrait les echantillons pour les 4 POV.
     [MODIFIE] Retourne (samples, game_format) pour metadata.
     [SUPPRIME] Plus de parametre game_format ni de vue tonpuu tronquee.
+    [V2] v2=True : obs 397 (279 + 118 canaux V2) pour TOUTES les decisions.
     """
     game_format = _detect_format(events)
     samples = []
     for pov in range(4):
-        samples.extend(events_to_samples(events, pov=pov))
+        samples.extend(events_to_samples(events, pov=pov, v2=v2))
     return samples, game_format

@@ -147,6 +147,7 @@ def train(args):
         files, args.head, cache_path=cache, verbose=True,
         parse_workers=args.parse_workers,
         max_samples=max_samples,
+        v2_channels=not args.legacy_279,
     )
 
     if len(ds) == 0:
@@ -229,16 +230,18 @@ def train(args):
             )
 
     # ---------------- Modele ----------------
+    in_ch = ds.n_channels          # [V2] 397 pour un cache V2, 279 sinon
     model = build_model(
         args.head,
         channels=args.channels,
         n_blocks=args.n_blocks,
         binary_hidden=args.binary_hidden,
+        in_channels=in_ch,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f'[train/{args.head}] params : {n_params/1e6:.3f}M  '
           f'(channels={args.channels}, blocks={args.n_blocks}, '
-          f'in_ch={N_CHANNELS})', flush=True)
+          f'in_ch={in_ch})', flush=True)
 
     # ---------------- Warm-start (optionnel) ----------------
     if args.warm_start:
@@ -255,8 +258,19 @@ def train(args):
                     print(f'[train/{args.head}] ATTENTION : le checkpoint est '
                           f'pour {ckpt_head}, warm-start SKIP', flush=True)
                 else:
+                    sd = dict(ckpt['model_state_dict'])
+                    # [V2] checkpoint 279 -> modele 397 : conv1 etendue
+                    # (anciens poids copies, 118 colonnes a zeros). Au pas 0
+                    # la policy est exactement la policy 279.
+                    w = sd.get('trunk.input_conv.weight')
+                    if (w is not None and w.ndim == 4
+                            and w.shape[1] != in_ch):
+                        from mahjong_ai.v2.model import adapt_weights_279_to_v2
+                        sd = adapt_weights_279_to_v2(sd)
+                        print(f'[train/{args.head}] [v2] conv1 adaptee '
+                              f'{w.shape[1]} -> {in_ch} canaux', flush=True)
                     missing, unexpected = model.load_state_dict(
-                        ckpt['model_state_dict'], strict=False)
+                        sd, strict=False)
                     if missing:
                         print(f'[train/{args.head}] cles manquantes : '
                               f'{missing}', flush=True)
@@ -333,7 +347,7 @@ def train(args):
                     'channels': args.channels,
                     'n_blocks': args.n_blocks,
                     'binary_hidden': args.binary_hidden,
-                    'in_channels': N_CHANNELS,
+                    'in_channels': in_ch,
                 },
                 'val_acc': va_acc,
                 'epoch': epoch + 1,
@@ -384,6 +398,11 @@ def main():
     p.add_argument('--channels', type=int, default=256)
     p.add_argument('--n-blocks', type=int, default=16)
     p.add_argument('--binary-hidden', type=int, default=256)
+
+    # [V2] obs 397 par defaut ; --legacy-279 pour les anciens caches
+    p.add_argument('--legacy-279', action='store_true',
+                   help='parser les obs en 279 canaux (anciens caches) au '
+                        'lieu des 397 canaux V2')
     args = p.parse_args()
     train(args)
 

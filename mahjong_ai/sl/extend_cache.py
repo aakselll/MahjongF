@@ -48,9 +48,20 @@ def main():
     if args.new_count > len(all_files):
         raise RuntimeError(f'Seulement {len(all_files)} fichiers dispo, '
                            f'{args.new_count} demandes')
+    # [V2] les nouveaux samples suivent le format du cache existant :
+    # sample_version >= 3 -> obs 397 (canaux V2), sinon obs 279
+    meta_path = os.path.join(os.path.dirname(args.cache_path) or '.',
+                             '_meta.pkl')
+    v2 = False
+    if os.path.isfile(meta_path):
+        with open(meta_path, 'rb') as f:
+            meta = pickle.load(f)
+        v2 = (meta.get('sample_version', 2) >= 3)
+        print(f'[extend] cache : sample_version={meta.get("sample_version")} '
+              f'n_channels={meta.get("n_channels")} -> v2={v2}', flush=True)
     # Renumerote : les nouveaux file_id commencent a args.existing_count
     new_tasks = [
-        (args.existing_count + i, all_files[args.existing_count + i])
+        (args.existing_count + i, all_files[args.existing_count + i], v2)
         for i in range(args.new_count - args.existing_count)
     ]
     print(f'[extend] {len(new_tasks)} nouveaux fichiers a parser '

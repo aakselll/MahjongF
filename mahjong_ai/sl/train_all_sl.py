@@ -48,6 +48,8 @@ def build_cmd(args, head, output_path):
         '--n-blocks', str(args.n_blocks),
         '--binary-hidden', str(args.binary_hidden),
     ]
+    if args.legacy_279:
+        cmd += ['--legacy-279']
     if args.cache_dir:
         cmd += ['--cache-dir', args.cache_dir]
     if args.max_files:
@@ -114,6 +116,10 @@ def main():
                    help='sous-ensemble de tetes a entrainer')
     p.add_argument('--skip-existing', action='store_true',
                    help='ne pas re-entrainer si le .pt existe deja')
+    # [V2] obs 397 par defaut ; --legacy-279 pour les anciens caches
+    p.add_argument('--legacy-279', action='store_true',
+                   help='parser les obs en 279 canaux (anciens caches) au '
+                        'lieu des 397 canaux V2')
     args = p.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)

@@ -303,7 +303,8 @@ def encode_v2(st: V2State) -> np.ndarray:
             for tile in tiles:
                 seen[tile] += 1.0
     for d in st.dora_indicators:
-        seen[_deaka(d)] += 1.0
+        if 0 <= int(d) < 34:         # ignore '?'/tuiles inconnues
+            seen[_deaka(d)] += 1.0
     out[i] = np.clip(seen / 4.0, 0.0, 1.0)
     i += 1
 
@@ -311,6 +312,8 @@ def encode_v2(st: V2State) -> np.ndarray:
     for s in range(4):
         for tiles, src in st.melds[s]:
             rel = (src - s) % 4          # 1 = gauche, 2 = en face, 3 = droite
+            if rel == 0:                 # kan fermé/augmenté : pas de source
+                continue
             row = i + s * 3 + (rel - 1)
             for tile in tiles:
                 out[row, tile] = 1.0
@@ -351,11 +354,12 @@ def encode_from_obs(obs279, discard_hist, seat: int, riichi_turns=None,
             out[i + s, tile] = max(out[i + s, tile], w)
             if not tg:
                 out[i + 4 + s, tile] = max(out[i + 4 + s, tile], w)
-        rt = None if riichi_turns is None else riichi_turns[s]
-        if rt is not None and 0 <= rt < len(rivers[s]):
-            out[i + 8 + s, rivers[s][rt][0]] = 1.0
-        else:
+        if riichi_turns is None:
             _warn_once('recency_riichi', 'riichi_turns non fourni')
+        else:
+            rt = riichi_turns[s]
+            if rt is not None and 0 <= rt < len(rivers[s]):
+                out[i + 8 + s, rivers[s][rt][0]] = 1.0
     i += 12
 
     # pos_window
@@ -415,7 +419,8 @@ def encode_from_obs(obs279, discard_hist, seat: int, riichi_turns=None,
                    'melds (incomplets mais utilisés)')
     if dora_indicators is not None:
         for d in dora_indicators:
-            seen[_deaka(int(d))] += 1.0
+            if 0 <= int(d) < 34:     # ignore '?'/tuiles inconnues
+                seen[_deaka(int(d))] += 1.0
     out[i] = np.clip(seen / 4.0, 0.0, 1.0)
     i += 1
 
@@ -424,6 +429,8 @@ def encode_from_obs(obs279, discard_hist, seat: int, riichi_turns=None,
         for s in range(4):
             for tiles, src in melds[s]:
                 rel = (int(src) - s) % 4
+                if rel == 0:             # kan fermé/augmenté : pas de source
+                    continue
                 row = i + s * 3 + (rel - 1)
                 for tile in tiles:
                     out[row, tile] = 1.0

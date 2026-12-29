@@ -35,7 +35,8 @@ import torch.nn.functional as F
 from mahjong_ai.agents.suphx_unified import (
     SuphxUnified, HEADS, HEAD_N_OUT)
 from mahjong_ai.sl.multitask_data import (
-    load_multitask_samples, split_by_file, QuotaBatcher, prefetch)
+    load_multitask_samples, split_by_file, QuotaBatcher, prefetch,
+    cache_n_channels)
 
 
 def class_weights(labels, n_classes, device):
@@ -112,6 +113,7 @@ def train(a):
     caps = {h: (a.cap_discard if h == 'discard' else a.cap_other)
             for h in HEADS}
     data = load_multitask_samples(a.cache_dir, caps, seed=a.seed)
+    n_ch = cache_n_channels(a.cache_dir)   # [V2] 397 (cache V2) ou 279
     train_idx, val_idx = split_by_file(data, a.val_fraction, seed=a.seed)
     for h in HEADS:
         print(f'[unified] {h:8s} train={len(train_idx[h]):>8d} '
@@ -142,13 +144,14 @@ def train(a):
     # ------------------------------ modele ------------------------------- #
     ded = {h: (a.dedicated_discard if h == 'discard' else a.dedicated_binary)
            for h in HEADS}
-    model = SuphxUnified(channels=a.channels, n_shared=a.n_shared,
+    model = SuphxUnified(in_channels=n_ch, channels=a.channels,
+                         n_shared=a.n_shared,
                          dedicated=ded, binary_hidden=a.binary_hidden
                          ).to(device)
     n_p = model.n_params()
     print(f'[unified] params : {n_p/1e6:.2f}M '
           f'(channels={a.channels}, partages={a.n_shared}, '
-          f'dedies={ded})', flush=True)
+          f'dedies={ded}, in_ch={n_ch})', flush=True)
     for h in HEADS:
         print(f'          chemin {h:8s}: {model.path_blocks(h)} blocs',
               flush=True)

@@ -1,0 +1,3 @@
+commande entrainement SL
+
+python -m mahjong_ai.sl.train_all_sl --data-dir data\tenhou_tonpusen --output-dir checkpoints\sl_unified_v2 --cache-dir cache\sl_tonpusen_v2 --warm-start-dir checkpoints\sl_unified_v2 --heads discard riichi chow pong kong --epochs 3 --batch-size 256 --lr 3e-4 --parse-workers 12 --channels 256 --n-blocks 16 --binary-hidden 256 --max-samples 400000 --skip-existing
