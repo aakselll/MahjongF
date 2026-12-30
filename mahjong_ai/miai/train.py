@@ -4,10 +4,11 @@ the default hyperparameters in the FTT paper »).
 
 Boucle par itération (marvel exact) :
 
-  1. COLLECTE self-play (collector.rollout_games, cache KV par siège,
-     fragments = manches) -> trajectoires paddées ;
+  1. COLLECTE self-play (collector.rollout_games) — sur GPU, mode SERVEUR :
+     workers moteur-seul + forwards FTT batchés sur cache anneau KV (une
+     ligne par siège actif) ; repli local CPU automatique sinon ;
   2. Q de ROLLOUT : critiqueur central figé -> Q paddé (B,T,34,4) ;
-  3. insertion dans le replay cyclique (échelle 64x) ;
+  3. insertion dans le replay cyclique (échelle 16x) ;
   4. ÉPOQUES POLITIQUE (4) x mini-batchs (4) : recalcul des probs agent,
      GAE-Q (gamma=1, lambda=0.95), surrogate PPO clippé (0.2) + kappa x
      KL(pi||uniforme), grad clip 1.0, Muon+AdamW ;
@@ -21,7 +22,16 @@ Usage (PowerShell, depuis D:\\MahjongF) :
 
     python -m mahjong_ai.miai.train --init-agent checkpoints\\miai_sl\\agent.pt ^
         --out-dir checkpoints\\miai_vrpo --iterations 2000 --games-per-iter 64 ^
-        --workers 8 --device cuda
+        --workers 12 --device cuda
+
+Performance (bundle) :
+  * AMP fp16 sur CUDA (--no-amp pour désactiver) : activations ~2x plus
+    légères -> micro-batchs auto doublés (grad=16/eval=64 sur 6 Go) ;
+  * serveur d'inférence batché pendant la collecte : le GPU ne reste plus
+    inactif ; pool de workers PERSISTANT (plus de respawn ni de
+    rechargement de modèle à chaque itération) ;
+  * instrumentation : ligne [miai] timings it N (collecte / q_rollout /
+    politique / critiqueur) + stats du serveur de collecte.
 
 Mémoire GPU : tous les forwards sur le rollout sont découpés en
 micro-batchs de fragments (--micro-batch, 0 = auto selon la VRAM ; en
@@ -45,7 +55,7 @@ import torch
 
 from mahjong_ai.miai.buffer import (FIELD_SPECS, TrajectoryBuffer,
                                     pad_trajectories)
-from mahjong_ai.miai.collector import rollout_games
+from mahjong_ai.miai.collector import rollout_games, shutdown_pool
 from mahjong_ai.miai.gae import compute_gae_from_qvalue
 from mahjong_ai.miai.losses import compute_clipped_pg_loss, \
     compute_qvalue_loss
@@ -65,6 +75,10 @@ _TORCH_OOM = getattr(torch, 'OutOfMemoryError', None)
 if _TORCH_OOM is None:
     _TORCH_OOM = torch.cuda.OutOfMemoryError
 
+_GradScaler = getattr(torch.amp, 'GradScaler', None)
+if _GradScaler is None:
+    _GradScaler = torch.cuda.amp.GradScaler
+
 
 def _replay_bytes_per_trajectory(horizon: int) -> int:
     """Octets d'une trajectoire stockée dans le replay (cf. FIELD_SPECS).
@@ -79,22 +93,24 @@ def _replay_bytes_per_trajectory(horizon: int) -> int:
     return n
 
 
-def _auto_micro_batches(device: torch.device) -> dict[str, int]:
+def _auto_micro_batches(device: torch.device,
+                        amp: bool = False) -> dict[str, int]:
     """Fragments par forward GPU (un fragment = T=48 pas x K=11 champs x
     S=32 slots) : ~17 Mo transitoires d'embedding + ~55-70 Mo d'activations
-    sauvegardées si grad (d=256, 8 couches). Valeurs volontairement
+    sauvegardées si grad (d=256, 8 couches). Avec AMP fp16 les activations
+    sont ~2x plus légères -> micro-batchs doublés. Valeurs volontairement
     conservatrices : l'adaptation OOM ne fait que réduire, jamais agrandir."""
     if device.type != 'cuda':
         return {'grad': 16, 'eval': 48}
     total = torch.cuda.get_device_properties(device).total_memory
     if total >= 24e9:
-        mb = {'grad': 64, 'eval': 256}
+        mb = {'grad': 128, 'eval': 512} if amp else {'grad': 64, 'eval': 256}
     elif total >= 12e9:
-        mb = {'grad': 32, 'eval': 128}
+        mb = {'grad': 64, 'eval': 256} if amp else {'grad': 32, 'eval': 128}
     elif total >= 8e9:
-        mb = {'grad': 16, 'eval': 64}
+        mb = {'grad': 32, 'eval': 128} if amp else {'grad': 16, 'eval': 64}
     else:
-        mb = {'grad': 8, 'eval': 32}
+        mb = {'grad': 16, 'eval': 64} if amp else {'grad': 8, 'eval': 32}
     return mb
 
 
@@ -107,15 +123,18 @@ class VRPOTrainer:
     def __init__(self, cfg: MIAIConfig, *, out_dir: str, init_agent=None,
                  init_critic=None, resume: bool = True, device: str = 'auto',
                  horizon: int = 48, log_every: int = 1, micro_batch: int = 0,
-                 replay_device: str | None = None):
+                 replay_device: str | None = None, use_amp: bool = True,
+                 timings: bool = True):
         self.cfg = cfg
         self.out_dir = out_dir
         self.horizon = int(horizon)
         self.log_every = int(log_every)
+        self.timings = bool(timings)
         os.makedirs(out_dir, exist_ok=True)
         self.device = torch.device(
             device if device != 'auto'
             else ('cuda' if torch.cuda.is_available() else 'cpu'))
+        self.use_amp = bool(use_amp) and self.device.type == 'cuda'
         self.replay_device = torch.device(
             cfg.replay_device if torch.cuda.is_available()
             or cfg.replay_device == 'cpu' else 'cpu')
@@ -165,13 +184,16 @@ class VRPOTrainer:
                                        device=self.replay_device,
                                        horizon=self.horizon)
 
-        # micro-batchs GPU (forwards par tranches de fragments)
-        self._mb = _auto_micro_batches(self.device)
+        # micro-batchs GPU (forwards par tranches de fragments) + AMP
+        self._mb = _auto_micro_batches(self.device, self.use_amp)
         if micro_batch > 0:
             self._mb = {'grad': int(micro_batch), 'eval': int(micro_batch)}
+        self.scaler_pg = _GradScaler('cuda', enabled=self.use_amp)
+        self.scaler_qv = _GradScaler('cuda', enabled=self.use_amp)
         print(f"[miai] micro-batch GPU : grad={self._mb['grad']} "
               f"eval={self._mb['eval']} fragments "
-              f"(replay sur {self.replay_device.type})", flush=True)
+              f"(replay sur {self.replay_device.type}, "
+              f"AMP={'fp16' if self.use_amp else 'off'})", flush=True)
 
         self.iteration = 0
         self.resume_from_state = resume
@@ -215,6 +237,24 @@ class VRPOTrainer:
         return path
 
     # ------------------------------------------------------------------ #
+    def _autocast(self):
+        """Contexte AMP fp16 (no-op sur CPU ou si --no-amp)."""
+        return torch.amp.autocast('cuda', dtype=torch.float16,
+                                  enabled=self.use_amp)
+
+    def _finish_step(self, opt, scaler, params, max_norm: float) -> None:
+        """Fin d'un pas d'optimiseur : unscale AMP -> clip -> step ->
+        mise à jour de l'échelle (no-op propre si AMP désactivé)."""
+        if scaler.is_enabled():
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(params, max_norm)
+            scaler.step(opt)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(params, max_norm)
+            opt.step()
+
+    # ------------------------------------------------------------------ #
     def _foreach_chunk(self, rows: torch.Tensor, kind: str, step,
                        restart=None) -> None:
         """Applique `step(tranche)` à `rows` (tensor 1D d'indices) par
@@ -251,13 +291,23 @@ class VRPOTrainer:
         self._save()            # rollout policy pour les workers
         rng = np.random.default_rng(cfg.seed)
 
+        try:
+            self._run_loop(total_iterations, rng)
+        finally:
+            shutdown_pool()     # pool persistant de collecte
+        self._save()
+        print("[miai] entraînement terminé", flush=True)
+
+    def _run_loop(self, total_iterations: int, rng) -> None:
+        cfg = self.cfg
         for it in range(self.iteration + 1, total_iterations + 1):
             t0 = time.time()
             sched = compute_schedule(cfg, it)
             apply_learning_rate(self.agent_opt, sched['agent_lr'])
             apply_learning_rate(self.critic_opt, sched['critic_lr'])
 
-            # 1. collecte self-play -----------------------------------------
+            # 1. collecte self-play (serveur batché GPU si CUDA) ----------
+            t_a = time.perf_counter()
             fragments, summaries = rollout_games(
                 self._rollout_policy_path(), cfg.games_per_iteration,
                 workers=cfg.workers if cfg.workers > 0 else
@@ -265,7 +315,8 @@ class VRPOTrainer:
                 seed=cfg.seed + it, temperature=cfg.temperature,
                 horizon=self.horizon, reward_mode=cfg.reward_mode,
                 payment_scale=cfg.payment_scale, uma=cfg.uma,
-                uma_scale=cfg.uma_scale)
+                uma_scale=cfg.uma_scale, infer_device=self.device)
+            t_collect = time.perf_counter() - t_a
             rollout = pad_trajectories(fragments, self.horizon,
                                        device=self.device)
             rollout = {k: v.to(self.device) for k, v in rollout.items()}
@@ -277,18 +328,21 @@ class VRPOTrainer:
             T_pad = int(rollout['head_ids'].shape[1])
             roll_q_pad = torch.zeros(B, T_pad, A_MAX, N_PLAYERS,
                                      device=self.device)
+            t_a = time.perf_counter()
 
             def _q_eval_step(rows: torch.Tensor) -> None:
                 mb = _subset(rollout, rows)
                 with torch.no_grad():
-                    qd, qc = self.critic.qvalues(
-                        mb['tokens'].long(), mb['slot_mask'].float(),
-                        mb['head_ids'])
-                    roll_q_pad[rows] = MIAICritic.q_padded(qd, qc,
-                                                           mb['head_ids'])
+                    with self._autocast():
+                        qd, qc = self.critic.qvalues(
+                            mb['tokens'].long(), mb['slot_mask'].float(),
+                            mb['head_ids'])
+                    roll_q_pad[rows] = MIAICritic.q_padded(
+                        qd.float(), qc.float(), mb['head_ids'])
 
             self._foreach_chunk(torch.arange(B, device=self.device),
                                 'eval', _q_eval_step)
+            t_qroll = time.perf_counter() - t_a
 
             # 3. replay (par tranches si l'itération dépasse la capacité) --
             B_eff = B
@@ -304,6 +358,7 @@ class VRPOTrainer:
             # micro-lot au lieu du mini-batch (adaptation mémoire) — même
             # échelle ~N(0,1), écart négligeable.
             pg_stats = {}
+            t_a = time.perf_counter()
             for epoch in range(cfg.policy_epochs):
                 indices = torch.randperm(B, device=self.device)
                 for start in range(0, B, mini_batch_size):
@@ -312,10 +367,13 @@ class VRPOTrainer:
 
                     def _pg_step(rows: torch.Tensor) -> None:
                         mb = _subset(rollout, rows)
-                        logits_d, logits_c = self.agent.forward_grid(
-                            mb['tokens'].long(), mb['slot_mask'].float())
+                        with self._autocast():
+                            logits_d, logits_c = self.agent.forward_grid(
+                                mb['tokens'].long(),
+                                mb['slot_mask'].float())
                         probs_new = MIAIAgent.probs_padded(
-                            logits_d, logits_c, mb['head_ids'],
+                            logits_d.float(), logits_c.float(),
+                            mb['head_ids'],
                             mb['avail_weights'].float(), temperature=1.0)
                         mb_q = roll_q_pad[rows]
                         with torch.no_grad():
@@ -330,7 +388,8 @@ class VRPOTrainer:
                         loss = pg.pg_loss_mean + sched['reg_coef'] \
                             * pg.kl_unif_mean
                         # accumulation : pondération = part du mini-batch
-                        (loss * (int(rows.shape[0]) / mb_len)).backward()
+                        (self.scaler_pg.scale(loss)
+                         * (int(rows.shape[0]) / mb_len)).backward()
                         pg_stats.update(
                             {'pg_loss': float(pg.pg_loss_mean.detach()),
                              'clip_frac': float(pg.clip_frac),
@@ -342,9 +401,10 @@ class VRPOTrainer:
                     self.agent_opt.zero_grad()
                     self._foreach_chunk(mb_idx, 'grad', _pg_step,
                                         restart=self.agent_opt.zero_grad)
-                    torch.nn.utils.clip_grad_norm_(self.agent.parameters(),
-                                                   cfg.grad_max_norm)
-                    self.agent_opt.step()
+                    self._finish_step(self.agent_opt, self.scaler_pg,
+                                      self.agent.parameters(),
+                                      cfg.grad_max_norm)
+            t_pg = time.perf_counter() - t_a
 
             # 5. époques critiqueur — 1re sur le rollout frais, suivantes
             #    échantillonnées du replay cyclique (recette marvel) ;
@@ -352,6 +412,7 @@ class VRPOTrainer:
             collect_batch = {k: rollout[k].to(self.device)
                              for k in _REPLAY_KEYS}
             qv_stats = {}
+            t_a = time.perf_counter()
             for aux_ep in range(cfg.critic_epochs):
                 if aux_ep > 0 and len(self.replay) >= mini_batch_size:
                     src = {k: v.to(self.device) for k, v in
@@ -368,16 +429,19 @@ class VRPOTrainer:
 
                     def _qv_step(rows: torch.Tensor) -> None:
                         mb = _subset(src, rows)
-                        with torch.no_grad():
+                        with torch.no_grad(), self._autocast():
                             ld, lc = self.agent.forward_grid(
-                                mb['tokens'].long(), mb['slot_mask'].float())
-                            probs_agent = MIAIAgent.probs_padded(
-                                ld, lc, mb['head_ids'],
-                                mb['avail_weights'].float())
-                        qd, qc = self.critic.qvalues(
-                            mb['tokens'].long(), mb['slot_mask'].float(),
-                            mb['head_ids'])
-                        q_pad = MIAICritic.q_padded(qd, qc, mb['head_ids'])
+                                mb['tokens'].long(),
+                                mb['slot_mask'].float())
+                        probs_agent = MIAIAgent.probs_padded(
+                            ld.float(), lc.float(), mb['head_ids'],
+                            mb['avail_weights'].float())
+                        with self._autocast():
+                            qd, qc = self.critic.qvalues(
+                                mb['tokens'].long(),
+                                mb['slot_mask'].float(), mb['head_ids'])
+                        q_pad = MIAICritic.q_padded(qd.float(), qc.float(),
+                                                    mb['head_ids'])
                         with torch.no_grad():
                             gae = compute_gae_from_qvalue(
                                 mb, q_pad, avail_probs_new=probs_agent,
@@ -387,7 +451,7 @@ class VRPOTrainer:
                             mb, q_pad, qvalue_lbd_true=gae.qvalue_lbd_true,
                             qvalue_td1_true=gae.qvalue_td1_true,
                             huber_delta=cfg.qvalue_huber_delta)
-                        (qv.qv_lbd_loss_mean
+                        (self.scaler_qv.scale(qv.qv_lbd_loss_mean)
                          * (int(rows.shape[0]) / mb_len)).backward()
                         qv_stats.update(
                             {'qv_lbd': float(qv.qv_lbd_loss_mean.detach()),
@@ -396,9 +460,10 @@ class VRPOTrainer:
                     self.critic_opt.zero_grad()
                     self._foreach_chunk(mb_idx, 'grad', _qv_step,
                                         restart=self.critic_opt.zero_grad)
-                    torch.nn.utils.clip_grad_norm_(self.critic.parameters(),
-                                                   cfg.grad_max_norm)
-                    self.critic_opt.step()
+                    self._finish_step(self.critic_opt, self.scaler_qv,
+                                      self.critic.parameters(),
+                                      cfg.grad_max_norm)
+            t_qv = time.perf_counter() - t_a
 
             # 6. EMA ----------------------------------------------------------
             self.ema.step(iteration=it)
@@ -422,6 +487,11 @@ class VRPOTrainer:
                       f"clip={sched['clip_coef']:.3f} "
                       f"reg={sched['reg_coef']:.4f} "
                       f"replay={len(self.replay)}", flush=True)
+                if self.timings:
+                    print(f"[miai] timings it {it}: collecte={t_collect:.1f}s "
+                          f"q_rollout={t_qroll:.1f}s "
+                          f"politique={t_pg:.1f}s critiqueur={t_qv:.1f}s",
+                          flush=True)
             if it % max(1, cfg.checkpoint_interval) == 0:
                 self._save()
                 torch.save(self.agent.state_dict_grid(),
@@ -431,8 +501,6 @@ class VRPOTrainer:
                       flush=True)
             if it % max(1, cfg.eval_interval) == 0 and cfg.eval_games > 0:
                 self._evaluate(cfg.eval_games)
-        self._save()
-        print("[miai] entraînement terminé", flush=True)
 
     # ------------------------------------------------------------------ #
     def _evaluate(self, n_games: int) -> None:
@@ -444,7 +512,8 @@ class VRPOTrainer:
             seed=self.cfg.seed + 777_000 + self.iteration,
             temperature=1e-6, horizon=self.horizon,
             reward_mode='round', payment_scale=0.0,
-            uma=self.cfg.uma, uma_scale=0.0)
+            uma=self.cfg.uma, uma_scale=0.0,
+            infer_device=self.device)
         ranks = np.array([s['mean_rank'] for s in summaries])
         scores = np.array([np.mean(s['scores']) / 1000.0 for s in summaries])
         print(f"[EVAL {self.iteration:5d}] mean_rank={ranks.mean():.3f} "
@@ -485,6 +554,10 @@ def main() -> None:
     p.add_argument('--micro-batch', dest='micro_batch', type=int, default=0,
                    help='fragments par forward GPU (0 = auto selon VRAM, '
                         'réduction auto /2 sur CUDA OOM)')
+    p.add_argument('--no-amp', dest='use_amp', action='store_false',
+                   help='désactive AMP fp16 (par défaut activé sur CUDA)')
+    p.add_argument('--no-timings', dest='timings', action='store_false',
+                   help='désactive la ligne [miai] timings par itération')
     p.add_argument('--replay-device', dest='replay_device',
                    choices=('cpu', 'cuda'), default=None,
                    help='device du replay cyclique (défaut : auto, CPU si '
@@ -527,7 +600,9 @@ def main() -> None:
                           device=args.device, horizon=args.horizon,
                           log_every=args.log_every,
                           micro_batch=args.micro_batch,
-                          replay_device=args.replay_device)
+                          replay_device=args.replay_device,
+                          use_amp=args.use_amp,
+                          timings=args.timings)
     with open(os.path.join(args.out_dir, 'config.json'), 'w',
               encoding='utf-8') as f:
         json.dump({k: (list(v) if isinstance(v, tuple) else v)

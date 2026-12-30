@@ -60,6 +60,8 @@ def tok(event: int, tile: int, aka: bool = False, flag: bool = False) -> int:
 
 TOK_NONE = tok(E_NONE, N_TILES)
 
+_CACHE_NEG = -(1 << 40)        # pos sentinelle : toujours hors fenêtre
+
 
 class FieldRecorder:
     """Construit la grille (T, K, S_max) de tokens : `begin_step()` ouvre le
@@ -96,13 +98,14 @@ class FieldRecorder:
 
 # --------------------------------------------------------------- attention -- #
 def _rope(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-    """RoPE : x (..., T, dh) ; pos : 1-D (T,) indices absolus. Rotation par
-    paires sur la dernière dimension, cos/sin broadcastés sur les dims de tête."""
+    """RoPE : x (..., T, dh) ; pos indices absolus, 1-D (T,) OU de forme
+    broadcastable vers x[..., T] (ex. (B,1,1) pour un pas par ligne).
+    Rotation par paires sur la dernière dimension, cos/sin broadcastés sur
+    les dims de tête."""
     dh = x.shape[-1]
-    T = x.shape[-2]
     inv = 1.0 / (10000 ** (torch.arange(0, dh, 2, device=x.device,
                                         dtype=torch.float32) / dh))
-    ang = pos.to(x.device, torch.float32).view(T, 1) * inv   # (T, dh/2)
+    ang = pos.to(x.device, torch.float32).unsqueeze(-1) * inv
     cos, sin = ang.cos(), ang.sin()
     x1, x2 = x[..., 0::2], x[..., 1::2]
     out = torch.empty_like(x)
@@ -297,5 +300,89 @@ class FTTPolicy(nn.Module):
             x = x + blk.ffn(blk.n3(x.unsqueeze(1))).squeeze(1)
         self._t += 1
         x = self.norm(x)
+        return {'discard': self.head_discard(x[:, F_HAND]),
+                'calls': self.head_calls(x[:, GLOBAL_FIELD])}
+
+    # ---- inférence incrémentale batchée (anneau KV, multi-sièges) --------- #
+    # Cache à capacité fixe W par ligne : le slot j = t % W est réécrit à
+    # chaque pas ; les slots périmés gardent un pos tel que rel >= W (ou la
+    # sentinelle) -> masqués par la MÊME règle que step(). L'ensemble des
+    # clés attendues est donc identique à step() : la variante batchée est
+    # exactement équivalente (test d'équivalence dédié).
+
+    @torch.no_grad()
+    def init_cache_ring(self, batch: int, device='cpu') -> None:
+        dh = self.cfg.d // self.cfg.heads
+        L = self.cfg.layers
+        self._ring = {
+            'k': torch.zeros(L, K_FIELDS, batch, self.cfg.heads,
+                             self.cfg.window, dh, device=device),
+            'v': torch.zeros(L, K_FIELDS, batch, self.cfg.heads,
+                             self.cfg.window, dh, device=device),
+            'pos': torch.full((batch, self.cfg.window), _CACHE_NEG,
+                              device=device, dtype=torch.long)}
+        self._ring_batch = batch
+
+    @torch.no_grad()
+    def reset_ring_rows(self, rows: torch.Tensor) -> None:
+        """Nouvelle manche pour les lignes données : pos -> sentinelle
+        (jamais d'attention à travers la frontière d'épisode)."""
+        self._ring['pos'][rows] = _CACHE_NEG
+
+    @torch.no_grad()
+    def step_ring(self, tokens: torch.Tensor, slot_mask: torch.Tensor,
+                  rows: torch.Tensor, t_rows: torch.Tensor,
+                  t_full: torch.Tensor):
+        """Pas incrémental batché sur TOUTES les lignes du cache anneau.
+
+        tokens/slot_mask : (B_all,K,S) — les lignes sans requête portent
+        TOK_NONE / masque nul (sortie ignorée) ; rows : (Breq,) indices des
+        lignes à avancer ; t_rows : (Breq,) positions absolues de ces
+        lignes ; t_full : (B_all,) positions de toutes les lignes (RoPE et
+        masque ; sortie ignorée hors requêtes).
+
+        Écriture du k/v courant AVANT l'attention : le slot réécrit
+        (t % W) ne peut contenir qu'un pos périmé (rel >= W) ou la
+        sentinelle — l'ensemble des clés attendues reste identique à
+        step(). Renvoie {'discard' (Breq,34), 'calls' (Breq,4)}."""
+        B = tokens.shape[0]
+        dh = self.cfg.d // self.cfg.heads
+        e = self.emb(tokens) * slot_mask.unsqueeze(-1)
+        x = e.sum(dim=2)                              # (B,K,d)
+        pos_ids = torch.arange(K_FIELDS, device=tokens.device)
+        x = x + self.field_emb(pos_ids).view(1, K_FIELDS, -1)
+        W = self.cfg.window
+        slot_cur = (t_rows % W)                       # (Breq,)
+        for li, blk in enumerate(self.blocks):
+            h = blk.n1(x).unsqueeze(1)                # (B,1,K,d)
+            q, k, v = blk.att_t.qkv(h).chunk(3, dim=-1)
+            q_s = blk.att_t._split(q)                 # (B,K,h,1,dh)
+            k_s = blk.att_t._split(k)
+            v_s = blk.att_t._split(v)
+            # 1. écriture anneau : k rope par ligne, v brut, pos = t
+            kc = _rope(k_s[:, :, :, 0, :], t_full.view(B, 1, 1))  # (B,K,h,dh)
+            ring = self._ring
+            for kk in range(K_FIELDS):
+                ring['k'][li, kk][rows, :, slot_cur] = kc[:, kk][rows]
+                ring['v'][li, kk][rows, :, slot_cur] = \
+                    v_s[:, kk, :, 0, :][rows]
+            ring['pos'][rows, slot_cur] = t_rows
+            # 2. attention q sur l'anneau (courant inclus)
+            qk = _rope(q_s[:, :, :, 0, :], t_full.view(B, 1, 1))
+            for kk in range(K_FIELDS):
+                ck = ring['k'][li, kk]                # (B,h,W,dh) déjà rope
+                cv = ring['v'][li, kk]
+                rel = t_full.view(B, 1) - ring['pos']       # (B,W)
+                att = (qk[:, kk].unsqueeze(-2) @ ck.transpose(-2, -1)) \
+                    / math.sqrt(dh)                   # (B,h,1,W)
+                att = att.masked_fill(
+                    ((rel < 0) | (rel >= W)).view(B, 1, 1, -1), -1e4)
+                att = att.softmax(-1)
+                y = (att @ cv).squeeze(-2)            # (B,h,dh)
+                y = y.reshape(B, -1)                  # (B,d), ordre h-major
+                x[:, kk] = x[:, kk] + blk.att_t.out(y)
+            x = x + blk.att_f(blk.n2(x.unsqueeze(1))).squeeze(1)
+            x = x + blk.ffn(blk.n3(x.unsqueeze(1))).squeeze(1)
+        x = self.norm(x)[rows]                        # (Breq,K,d)
         return {'discard': self.head_discard(x[:, F_HAND]),
                 'calls': self.head_calls(x[:, GLOBAL_FIELD])}

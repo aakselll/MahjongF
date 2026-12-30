@@ -33,7 +33,7 @@ import torch
 import torch.nn as nn
 
 from mahjong_ai.v2.ftt import (FTTConfig, FTTPolicy, FTTBlock, _RMS,
-                               K_FIELDS, F_HAND, GLOBAL_FIELD)
+                               K_FIELDS, F_HAND, GLOBAL_FIELD, TOK_NONE)
 
 A_MAX = 34                       # taille paddée de l'espace d'action
 N_CALL_CAND = 4                  # candidats max d'une décision d'appel
@@ -315,6 +315,64 @@ class MIAIAgent(nn.Module):
         self._seat_pos[seat] = self.net._t
         return (out['discard'][0].float().cpu().numpy(),
                 out['calls'][0].float().cpu().numpy())
+
+    # ---- rollout batché (anneau KV partagé, serveur d'inférence) -----------
+    def init_rollout_batch(self, n_seats: int, device: str = 'cpu') -> None:
+        """Cache anneau batché pour `n_seats` lignes (serveur d'inférence
+        centralisé). Les lignes remplacent les caches per-seat : NE PAS
+        mélanger avec init_rollout/step_seat."""
+        self.net.init_cache_ring(int(n_seats), device=device)
+        self._ring_n = int(n_seats)
+        self._seat_pos = [0] * int(n_seats)
+
+    def reset_rollout_batch(self, seats=None) -> None:
+        """Nouvelle manche pour les lignes données (toutes par défaut) :
+        pos -> sentinelle, compteurs de pas à zéro."""
+        n = getattr(self, '_ring_n', 0)
+        if not n:
+            return
+        rows = list(range(n)) if seats is None else [int(s) for s in seats]
+        dev = self.net._ring['pos'].device
+        self.net.reset_ring_rows(torch.tensor(rows, device=dev))
+        for r in rows:
+            self._seat_pos[r] = 0
+
+    @torch.no_grad()
+    def step_batch(self, requests):
+        """Un pas batché pour plusieurs sièges (équivalent exact de
+        step_seat par requête, vérifié par test d'équivalence).
+
+        requests : liste de (seat, tokens (K,S) np.int32, slot_mask
+        (K,S) np.float32), sièges distincts. Renvoie [(logits_d (34,),
+        logits_c (4,)), ...] numpy dans l'ordre des requêtes."""
+        n = self._ring_n
+        dev = self.net._ring['pos'].device
+        seats = [int(r[0]) for r in requests]
+        if len(set(seats)) != len(seats):
+            raise ValueError("step_batch : sièges en double dans le lot")
+        if not requests:
+            return []
+        tok0 = np.asarray(requests[0][1])
+        S = int(tok0.shape[-1])
+        tok_full = torch.full((n, K_FIELDS, S), TOK_NONE, dtype=torch.long,
+                              device=dev)
+        mk_full = torch.zeros((n, K_FIELDS, S), dtype=torch.float32,
+                              device=dev)
+        for seat, tk, mk in requests:
+            tok_full[seat] = torch.as_tensor(np.asarray(tk),
+                                             dtype=torch.long).to(dev)
+            mk_full[seat] = torch.as_tensor(np.asarray(mk),
+                                            dtype=torch.float32).to(dev)
+        rows = torch.tensor(seats, dtype=torch.long, device=dev)
+        t_rows = torch.tensor([self._seat_pos[s] for s in seats],
+                              dtype=torch.long, device=dev)
+        t_full = torch.tensor(self._seat_pos, dtype=torch.long, device=dev)
+        out = self.net.step_ring(tok_full, mk_full, rows, t_rows, t_full)
+        for s in seats:
+            self._seat_pos[s] += 1
+        ld = out['discard'].float().cpu().numpy()
+        lc = out['calls'].float().cpu().numpy()
+        return [(ld[i], lc[i]) for i in range(len(requests))]
 
     # ---- chargement ---------------------------------------------------------
     def state_dict_grid(self) -> dict:
