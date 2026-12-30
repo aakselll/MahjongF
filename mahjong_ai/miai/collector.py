@@ -245,9 +245,13 @@ def rollout_games(policy_path: str, n_games: int, *, workers: int, seed: int,
     per = max(1, n_games // workers)
     counts = [per] * workers
     counts[0] += n_games - per * workers
-    args = [(policy_path, 'cpu')] * workers
+    # initargs : UN seul tuple, déballé en _worker_init(*initargs) pour
+    # CHAQUE worker — pas une liste de tuples par worker (sinon TypeError
+    # « takes from 1 to 2 positional arguments but N were given » et le
+    # Pool respawn des workers en boucle).
     with mp.get_context('spawn').Pool(
-            processes=workers, initializer=_worker_init, initargs=args) as pool:
+            processes=workers, initializer=_worker_init,
+            initargs=(policy_path, 'cpu')) as pool:
         jobs = [pool.apply_async(play_games, kwds=dict(
             n_games=c, seed=seed + 1000 * w, temperature=temperature,
             horizon=horizon, reward_mode=reward_mode,

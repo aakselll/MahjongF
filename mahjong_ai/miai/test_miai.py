@@ -248,6 +248,18 @@ def t4_collector() -> None:
           abs(pay_sum) < 1.0, f"{pay_sum:+.3f}")
     mean_rank = np.mean([s['mean_rank'] for s in summaries])
     check("mean_rank ≈ 2.5", 1.0 <= mean_rank <= 4.0, f"{mean_rank:.3f}")
+    # régression : chemin Pool spawn avec workers>=2 (bug initargs
+    # « _worker_init() takes 8 positional arguments » — T4 in-process ne
+    # couvrait pas ce chemin). 2 parties, 2 workers, checkpoint tiny.
+    from mahjong_ai.miai.collector import rollout_games
+    fr2, sm2 = rollout_games(path, 2, workers=2, seed=7, temperature=1.0,
+                             horizon=48, reward_mode='round',
+                             payment_scale=1.0,
+                             uma=(0.045, 0.015, -0.015, -0.045),
+                             uma_scale=1.0)
+    check("Pool spawn (workers=2) : collecte OK",
+          len(sm2) == 2 and len(fr2) > 0,
+          f"{len(fr2)} fragments, {len(sm2)} résumés")
     shutil.rmtree(tmp)
 
 

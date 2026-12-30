@@ -22,6 +22,15 @@ Usage (PowerShell, depuis D:\\MahjongF) :
     python -m mahjong_ai.miai.train --init-agent checkpoints\\miai_sl\\agent.pt ^
         --out-dir checkpoints\\miai_vrpo --iterations 2000 --games-per-iter 64 ^
         --workers 8 --device cuda
+
+Mémoire GPU : tous les forwards sur le rollout sont découpés en
+micro-batchs de fragments (--micro-batch, 0 = auto selon la VRAM ; en
+cas de CUDA OOM le micro-batch est divisé par 2 automatiquement et la
+phase concernée reprend à zéro). Sur une GPU < ~8 Go le replay cyclique
+bascule automatiquement sur la RAM CPU. Astuce anti-fragmentation
+(PowerShell, avant le lancement) :
+
+    $env:PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 """
 from __future__ import annotations
 
@@ -34,20 +43,59 @@ import time
 import numpy as np
 import torch
 
-from mahjong_ai.miai.buffer import TrajectoryBuffer, pad_trajectories
+from mahjong_ai.miai.buffer import (FIELD_SPECS, TrajectoryBuffer,
+                                    pad_trajectories)
 from mahjong_ai.miai.collector import rollout_games
 from mahjong_ai.miai.gae import compute_gae_from_qvalue
 from mahjong_ai.miai.losses import compute_clipped_pg_loss, \
     compute_qvalue_loss
-from mahjong_ai.miai.model import (MIAIAgent, MIAICritic, MIAIConfig,
-                                   compute_schedule, configure_optimizer,
-                                   load_agent_checkpoint, save_checkpoint)
+from mahjong_ai.miai.model import (A_MAX, N_PLAYERS, MIAIAgent, MIAICritic,
+                                   MIAIConfig, compute_schedule,
+                                   configure_optimizer, load_agent_checkpoint,
+                                   save_checkpoint)
 from mahjong_ai.miai.optim import (ExponentialMovingAverageUpdater,
                                    apply_learning_rate)
 
 _REPLAY_KEYS = ('num_steps', 'tokens', 'slot_mask', 'head_ids',
                 'avail_weights', 'avail_probs', 'action_taken', 'rewards',
                 'player_ids')
+
+# CUDA OOM : torch.OutOfMemoryError (torch >= 2.0) ; alias sinon
+_TORCH_OOM = getattr(torch, 'OutOfMemoryError', None)
+if _TORCH_OOM is None:
+    _TORCH_OOM = torch.cuda.OutOfMemoryError
+
+
+def _replay_bytes_per_trajectory(horizon: int) -> int:
+    """Octets d'une trajectoire stockée dans le replay (cf. FIELD_SPECS).
+    Tolère les variantes (tail, dtype) et (tail, dtype, fill)."""
+    n = 4                                   # num_steps int32
+    for spec in FIELD_SPECS.values():
+        tail, dtype = spec[0], spec[1]      # indexation : arity-agnostique
+        width = 1
+        for s in tail:
+            width *= int(s)
+        n += int(horizon) * width * torch.empty((), dtype=dtype).element_size()
+    return n
+
+
+def _auto_micro_batches(device: torch.device) -> dict[str, int]:
+    """Fragments par forward GPU (un fragment = T=48 pas x K=11 champs x
+    S=32 slots) : ~17 Mo transitoires d'embedding + ~55-70 Mo d'activations
+    sauvegardées si grad (d=256, 8 couches). Valeurs volontairement
+    conservatrices : l'adaptation OOM ne fait que réduire, jamais agrandir."""
+    if device.type != 'cuda':
+        return {'grad': 16, 'eval': 48}
+    total = torch.cuda.get_device_properties(device).total_memory
+    if total >= 24e9:
+        mb = {'grad': 64, 'eval': 256}
+    elif total >= 12e9:
+        mb = {'grad': 32, 'eval': 128}
+    elif total >= 8e9:
+        mb = {'grad': 16, 'eval': 64}
+    else:
+        mb = {'grad': 8, 'eval': 32}
+    return mb
 
 
 def _subset(rollout: dict[str, torch.Tensor],
@@ -58,7 +106,8 @@ def _subset(rollout: dict[str, torch.Tensor],
 class VRPOTrainer:
     def __init__(self, cfg: MIAIConfig, *, out_dir: str, init_agent=None,
                  init_critic=None, resume: bool = True, device: str = 'auto',
-                 horizon: int = 48, log_every: int = 1):
+                 horizon: int = 48, log_every: int = 1, micro_batch: int = 0,
+                 replay_device: str | None = None):
         self.cfg = cfg
         self.out_dir = out_dir
         self.horizon = int(horizon)
@@ -101,10 +150,28 @@ class VRPOTrainer:
         self.collect_batch = 4 * cfg.games_per_iteration   # 4 fragments/manche
         # fragments réels par itération ≈ 4 sièges x ~5 manches (+ enchousen)
         self.collect_batch_estimate = cfg.games_per_iteration * 24
-        self.replay = TrajectoryBuffer(
-            capacity=max(1, cfg.replay_buffer_scale
-                         * self.collect_batch_estimate),
-            device=self.replay_device, horizon=self.horizon)
+        if replay_device is not None:
+            cfg.replay_device = replay_device
+        replay_capacity = max(1, cfg.replay_buffer_scale
+                              * self.collect_batch_estimate)
+        if (self.replay_device.type == 'cuda' and self.device.type == 'cuda'):
+            rb = replay_capacity * _replay_bytes_per_trajectory(self.horizon)
+            if rb > 0.25 * torch.cuda.get_device_properties(
+                    self.device).total_memory:
+                print(f"[miai] replay ({rb / 2**30:.1f} Go) trop gros pour "
+                      "la VRAM : buffer cyclique sur RAM CPU", flush=True)
+                self.replay_device = torch.device('cpu')
+        self.replay = TrajectoryBuffer(capacity=replay_capacity,
+                                       device=self.replay_device,
+                                       horizon=self.horizon)
+
+        # micro-batchs GPU (forwards par tranches de fragments)
+        self._mb = _auto_micro_batches(self.device)
+        if micro_batch > 0:
+            self._mb = {'grad': int(micro_batch), 'eval': int(micro_batch)}
+        print(f"[miai] micro-batch GPU : grad={self._mb['grad']} "
+              f"eval={self._mb['eval']} fragments "
+              f"(replay sur {self.replay_device.type})", flush=True)
 
         self.iteration = 0
         self.resume_from_state = resume
@@ -148,6 +215,36 @@ class VRPOTrainer:
         return path
 
     # ------------------------------------------------------------------ #
+    def _foreach_chunk(self, rows: torch.Tensor, kind: str, step,
+                       restart=None) -> None:
+        """Applique `step(tranche)` à `rows` (tensor 1D d'indices) par
+        tranches <= micro-batch `kind` ('grad' ou 'eval').
+
+        Sur CUDA OOM : vide le cache, divise le micro-batch par 2 et
+        REPREND LE PARCOURS AU DÉBUT — `restart` purge l'accumulation de
+        gradients partielle (sinon les grads du chunk qui a échoué
+        seraient comptés deux fois)."""
+        rows = rows.reshape(-1)
+        i = 0
+        while i < rows.shape[0]:
+            size = min(self._mb[kind], int(rows.shape[0] - i))
+            try:
+                step(rows[i:i + size])
+            except _TORCH_OOM:
+                if self._mb[kind] <= 1:
+                    raise
+                if self.device.type == 'cuda':
+                    torch.cuda.empty_cache()
+                self._mb[kind] = max(1, self._mb[kind] // 2)
+                print(f"[miai] CUDA OOM -> micro-batch {kind} réduit à "
+                      f"{self._mb[kind]} fragments", flush=True)
+                if restart is not None:
+                    restart()
+                i = 0
+                continue
+            i += size
+
+    # ------------------------------------------------------------------ #
     def run(self, total_iterations: int) -> None:
         cfg = self.cfg
         self._resume()
@@ -176,13 +273,22 @@ class VRPOTrainer:
             steps = int(rollout['num_steps'].sum())
             mini_batch_size = max(1, math.ceil(B / cfg.mini_batches))
 
-            # 2. Q de rollout (critiqueur figé) -----------------------------
-            with torch.no_grad():
-                qd, qc = self.critic.qvalues(
-                    rollout['tokens'].long(),
-                    rollout['slot_mask'].float(), rollout['head_ids'])
-                roll_q_pad = MIAICritic.q_padded(qd, qc, rollout['head_ids'])
-                roll_q_pad = roll_q_pad.detach()
+            # 2. Q de rollout (critiqueur figé) — par tranches (VRAM) -------
+            T_pad = int(rollout['head_ids'].shape[1])
+            roll_q_pad = torch.zeros(B, T_pad, A_MAX, N_PLAYERS,
+                                     device=self.device)
+
+            def _q_eval_step(rows: torch.Tensor) -> None:
+                mb = _subset(rollout, rows)
+                with torch.no_grad():
+                    qd, qc = self.critic.qvalues(
+                        mb['tokens'].long(), mb['slot_mask'].float(),
+                        mb['head_ids'])
+                    roll_q_pad[rows] = MIAICritic.q_padded(qd, qc,
+                                                           mb['head_ids'])
+
+            self._foreach_chunk(torch.arange(B, device=self.device),
+                                'eval', _q_eval_step)
 
             # 3. replay (par tranches si l'itération dépasse la capacité) --
             B_eff = B
@@ -193,80 +299,106 @@ class VRPOTrainer:
                                                                 B),
                                                      device=self.device)))
 
-            # 4. époques politique -------------------------------------------
+            # 4. époques politique (micro-batchs + accumulation de grads) ----
+            # NB : la normalisation z-score de l'avantage se fait par
+            # micro-lot au lieu du mini-batch (adaptation mémoire) — même
+            # échelle ~N(0,1), écart négligeable.
             pg_stats = {}
             for epoch in range(cfg.policy_epochs):
                 indices = torch.randperm(B, device=self.device)
                 for start in range(0, B, mini_batch_size):
-                    mb = _subset(rollout,
-                                 indices[start:start + mini_batch_size])
-                    logits_d, logits_c = self.agent.forward_grid(
-                        mb['tokens'].long(), mb['slot_mask'].float())
-                    probs_new = MIAIAgent.probs_padded(
-                        logits_d, logits_c, mb['head_ids'],
-                        mb['avail_weights'].float(),
-                        temperature=1.0)
-                    mb_q = roll_q_pad[indices[start:start + mini_batch_size]]
-                    with torch.no_grad():
-                        gae = compute_gae_from_qvalue(
-                            mb, mb_q, avail_probs_new=probs_new,
-                            discount_gamma=cfg.discount_gamma,
-                            gae_lambda=cfg.gae_lambda)
-                    pg = compute_clipped_pg_loss(
-                        mb, clip_coef=sched['clip_coef'],
-                        avail_probs_new=probs_new,
-                        player_advantage=gae.player_advantage)
-                    loss = pg.pg_loss_mean + sched['reg_coef'] \
-                        * pg.kl_unif_mean
+                    mb_idx = indices[start:start + mini_batch_size]
+                    mb_len = int(mb_idx.shape[0])
+
+                    def _pg_step(rows: torch.Tensor) -> None:
+                        mb = _subset(rollout, rows)
+                        logits_d, logits_c = self.agent.forward_grid(
+                            mb['tokens'].long(), mb['slot_mask'].float())
+                        probs_new = MIAIAgent.probs_padded(
+                            logits_d, logits_c, mb['head_ids'],
+                            mb['avail_weights'].float(), temperature=1.0)
+                        mb_q = roll_q_pad[rows]
+                        with torch.no_grad():
+                            gae = compute_gae_from_qvalue(
+                                mb, mb_q, avail_probs_new=probs_new,
+                                discount_gamma=cfg.discount_gamma,
+                                gae_lambda=cfg.gae_lambda)
+                        pg = compute_clipped_pg_loss(
+                            mb, clip_coef=sched['clip_coef'],
+                            avail_probs_new=probs_new,
+                            player_advantage=gae.player_advantage)
+                        loss = pg.pg_loss_mean + sched['reg_coef'] \
+                            * pg.kl_unif_mean
+                        # accumulation : pondération = part du mini-batch
+                        (loss * (int(rows.shape[0]) / mb_len)).backward()
+                        pg_stats.update(
+                            {'pg_loss': float(pg.pg_loss_mean.detach()),
+                             'clip_frac': float(pg.clip_frac),
+                             'kl_unif': float(pg.kl_unif_mean.detach()),
+                             'kl_ref': float(pg.kl_ref_mean.detach()),
+                             'adv_mean': float(pg.adv_mean.detach()),
+                             'adv_std': float(pg.adv_std.detach())})
+
                     self.agent_opt.zero_grad()
-                    loss.backward()
+                    self._foreach_chunk(mb_idx, 'grad', _pg_step,
+                                        restart=self.agent_opt.zero_grad)
                     torch.nn.utils.clip_grad_norm_(self.agent.parameters(),
                                                    cfg.grad_max_norm)
                     self.agent_opt.step()
-                    pg_stats = {'pg_loss': float(pg.pg_loss_mean),
-                                'clip_frac': float(pg.clip_frac),
-                                'kl_unif': float(pg.kl_unif_mean),
-                                'kl_ref': float(pg.kl_ref_mean),
-                                'adv_mean': float(pg.adv_mean),
-                                'adv_std': float(pg.adv_std)}
 
-            # 5. époques critiqueur (1re sur rollout frais, puis replay) ----
+            # 5. époques critiqueur — 1re sur le rollout frais, suivantes
+            #    échantillonnées du replay cyclique (recette marvel) ;
+            #    micro-batchs + accumulation de grads.
             collect_batch = {k: rollout[k].to(self.device)
                              for k in _REPLAY_KEYS}
             qv_stats = {}
             for aux_ep in range(cfg.critic_epochs):
-                total_trajs = int(collect_batch['num_steps'].shape[0])
+                if aux_ep > 0 and len(self.replay) >= mini_batch_size:
+                    src = {k: v.to(self.device) for k, v in
+                           self.replay.sample(mini_batch_size).items()}
+                else:
+                    src = collect_batch
+                total_trajs = int(src['num_steps'].shape[0])
                 if total_trajs == 0:
                     break
                 perm = torch.randperm(total_trajs, device=self.device)
                 for start in range(0, total_trajs, mini_batch_size):
-                    mb = _subset(collect_batch,
-                                 perm[start:start + mini_batch_size])
-                    with torch.no_grad():
-                        ld, lc = self.agent.forward_grid(
-                            mb['tokens'].long(), mb['slot_mask'].float())
-                        probs_agent = MIAIAgent.probs_padded(
-                            ld, lc, mb['head_ids'], mb['avail_weights'].float())
-                    qd, qc = self.critic.qvalues(
-                        mb['tokens'].long(), mb['slot_mask'].float(),
-                        mb['head_ids'])
-                    q_pad = MIAICritic.q_padded(qd, qc, mb['head_ids'])
-                    with torch.no_grad():
-                        gae = compute_gae_from_qvalue(
-                            mb, q_pad, avail_probs_new=probs_agent,
-                            discount_gamma=cfg.discount_gamma,
-                            gae_lambda=cfg.gae_lambda)
-                    qv = compute_qvalue_loss(
-                        mb, q_pad, qvalue_lbd_true=gae.qvalue_lbd_true,
-                        qvalue_td1_true=gae.qvalue_td1_true,
-                        huber_delta=cfg.qvalue_huber_delta)
+                    mb_idx = perm[start:start + mini_batch_size]
+                    mb_len = int(mb_idx.shape[0])
+
+                    def _qv_step(rows: torch.Tensor) -> None:
+                        mb = _subset(src, rows)
+                        with torch.no_grad():
+                            ld, lc = self.agent.forward_grid(
+                                mb['tokens'].long(), mb['slot_mask'].float())
+                            probs_agent = MIAIAgent.probs_padded(
+                                ld, lc, mb['head_ids'],
+                                mb['avail_weights'].float())
+                        qd, qc = self.critic.qvalues(
+                            mb['tokens'].long(), mb['slot_mask'].float(),
+                            mb['head_ids'])
+                        q_pad = MIAICritic.q_padded(qd, qc, mb['head_ids'])
+                        with torch.no_grad():
+                            gae = compute_gae_from_qvalue(
+                                mb, q_pad, avail_probs_new=probs_agent,
+                                discount_gamma=cfg.discount_gamma,
+                                gae_lambda=cfg.gae_lambda)
+                        qv = compute_qvalue_loss(
+                            mb, q_pad, qvalue_lbd_true=gae.qvalue_lbd_true,
+                            qvalue_td1_true=gae.qvalue_td1_true,
+                            huber_delta=cfg.qvalue_huber_delta)
+                        (qv.qv_lbd_loss_mean
+                         * (int(rows.shape[0]) / mb_len)).backward()
+                        qv_stats.update(
+                            {'qv_lbd': float(qv.qv_lbd_loss_mean.detach()),
+                             'qv_td1': float(qv.qv_td1_loss_mean.detach())})
+
                     self.critic_opt.zero_grad()
-                    qv.qv_lbd_loss_mean.backward()
+                    self._foreach_chunk(mb_idx, 'grad', _qv_step,
+                                        restart=self.critic_opt.zero_grad)
                     torch.nn.utils.clip_grad_norm_(self.critic.parameters(),
                                                    cfg.grad_max_norm)
                     self.critic_opt.step()
-                    qv_stats = {'qv_lbd': float(qv.qv_lbd_loss_mean),
-                                'qv_td1': float(qv.qv_td1_loss_mean)}
 
             # 6. EMA ----------------------------------------------------------
             self.ema.step(iteration=it)
@@ -350,6 +482,13 @@ def main() -> None:
     p.add_argument('--init-critic', default=None)
     p.add_argument('--no-resume', action='store_true')
     p.add_argument('--device', default='auto')
+    p.add_argument('--micro-batch', dest='micro_batch', type=int, default=0,
+                   help='fragments par forward GPU (0 = auto selon VRAM, '
+                        'réduction auto /2 sur CUDA OOM)')
+    p.add_argument('--replay-device', dest='replay_device',
+                   choices=('cpu', 'cuda'), default=None,
+                   help='device du replay cyclique (défaut : auto, CPU si '
+                        'la VRAM est limite)')
     p.add_argument('--horizon', type=int, default=48)
     p.add_argument('--iterations', type=int, default=2000)
     p.add_argument('--games-per-iter', dest='games_per_iteration',
@@ -386,7 +525,9 @@ def main() -> None:
                           init_critic=args.init_critic,
                           resume=not args.no_resume,
                           device=args.device, horizon=args.horizon,
-                          log_every=args.log_every)
+                          log_every=args.log_every,
+                          micro_batch=args.micro_batch,
+                          replay_device=args.replay_device)
     with open(os.path.join(args.out_dir, 'config.json'), 'w',
               encoding='utf-8') as f:
         json.dump({k: (list(v) if isinstance(v, tuple) else v)
