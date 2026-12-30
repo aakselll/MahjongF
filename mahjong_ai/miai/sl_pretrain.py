@@ -19,6 +19,11 @@ Usage (PowerShell, depuis D:\\MahjongF) :
     python -m mahjong_ai.miai.sl_pretrain --data-dir data\\tenhou_tonpusen ^
         --output checkpoints\\miai_sl\\agent.pt --epochs 3 --batch-games 16
 
+Reprise sans refaire les epochs précédents ([fix initfrom v1]) :
+
+    python -m mahjong_ai.miai.sl_pretrain --init-from checkpoints\\miai_sl\\agent_e3.pt ^
+        --output checkpoints\\miai_sl\\agent.pt --epochs 3 --batch-games 16
+
 Les fragments parsés sont mis en cache shardé (cache\\miai_sl_fragments par
 défaut, ~13 Go) : un second lancement (epochs supplémentaires, autre lr...)
 saute le parse de ~70 min. --no-cache pour désactiver.
@@ -43,7 +48,7 @@ from mahjong_ai.miai.fields import SeatRecorder
 from mahjong_ai.miai.model import (A_MAX, HEAD_DISCARD, HEAD_RIICHI,
                                    HEAD_CHOW, HEAD_PONG, HEAD_KONG,
                                    MIAIAgent, MIAIConfig, configure_optimizer,
-                                   save_checkpoint)
+                                   load_agent_checkpoint, save_checkpoint)
 
 _BAKAZE = {'E': 0, 'S': 1, 'W': 2, 'N': 3}
 _HORIZON = 48
@@ -572,7 +577,29 @@ def train(args) -> None:
     print(f"[sl_pretrain] device = {device}", flush=True)
     cfg = MIAIConfig(d=args.d, layers=args.layers, heads=args.heads,
                      window=args.window, dff=args.dff)
-    agent = MIAIAgent(cfg).to(device)
+    base_epoch = 0
+    best_val = -1.0
+    if args.init_from:
+        # [fix initfrom v1] reprise warm-start : poids + config du checkpoint
+        # font foi. L'état Muon/Adam repart de zéro (transitoire bref au
+        # premier epoch, normal). best_val part de la valeur du checkpoint :
+        # agent.pt n'est écrasé que par un epoch MEILLEUR.
+        cfg_ck, agent, ck_extra = load_agent_checkpoint(args.init_from,
+                                                        device=str(device))
+        diff = [k for k in ('d', 'layers', 'heads', 'window', 'dff')
+                if getattr(cfg_ck, k, None) != getattr(cfg, k, None)]
+        if diff:
+            print(f"[sl_pretrain] init-from: config du checkpoint fait foi "
+                  f"({', '.join(f'{k}={getattr(cfg_ck, k)}' for k in diff)} "
+                  f"≠ CLI)", flush=True)
+        cfg = cfg_ck
+        b = ck_extra.get('val_acc_discard')
+        best_val = float(b) if b is not None else -1.0
+        base_epoch = int(ck_extra.get('epoch', 0) or 0)
+        print(f"[sl_pretrain] init depuis {args.init_from} (epoch "
+              f"{base_epoch}, val_acc_discard={b})", flush=True)
+    else:
+        agent = MIAIAgent(cfg).to(device)
     opt = configure_optimizer(agent, lr=args.lr, cfg=cfg)
 
     print(f"[sl_pretrain] chargement des logs {args.data_dir}", flush=True)
@@ -591,7 +618,6 @@ def train(args) -> None:
           flush=True)
 
     os.makedirs(os.path.dirname(args.output) or '.', exist_ok=True)
-    best_val = -1.0
     saved = False
     rng = random.Random(args.seed + 1)
     for epoch in range(1, args.epochs + 1):
@@ -610,7 +636,8 @@ def train(args) -> None:
             ep_ad += acc_d
             ep_ac += acc_c
             nb += 1
-        msg = (f"[sl_pretrain] epoch {epoch}/{args.epochs} "
+        msg = (f"[sl_pretrain] epoch {base_epoch + epoch}/"
+               f"{base_epoch + args.epochs} "
                f"loss={ep_loss / max(nb, 1):.4f} "
                f"acc_discard={ep_ad / max(nb, 1):.4f} "
                f"acc_calls={ep_ac / max(nb, 1):.4f} "
@@ -636,15 +663,22 @@ def train(args) -> None:
                 best_val = val_score
                 save_checkpoint(args.output, cfg=cfg, agent=agent,
                                 extra={'val_acc_discard': float(val_score),
-                                       'epoch': epoch})
+                                       'epoch': base_epoch + epoch})
                 saved = True
                 msg += " [sauvé]"
         print(msg, flush=True)
     if not saved:
-        # aucune éval sauvegardée (eval_every=0) -> dernier epoch
-        save_checkpoint(args.output, cfg=cfg, agent=agent,
-                        extra={'epoch': args.epochs})
-        print(f"[sl_pretrain] checkpoint final -> {args.output}", flush=True)
+        if args.init_from:
+            # reprise : aucun epoch n'a fait mieux que le checkpoint de
+            # départ -> ne PAS écraser agent.pt avec un modèle moins bon
+            print(f"[sl_pretrain] aucun epoch > val_acc_discard="
+                  f"{best_val:.4f} -> {args.output} inchangé", flush=True)
+        else:
+            # aucune éval sauvegardée (eval_every=0) -> dernier epoch
+            save_checkpoint(args.output, cfg=cfg, agent=agent,
+                            extra={'epoch': args.epochs})
+            print(f"[sl_pretrain] checkpoint final -> {args.output}",
+                  flush=True)
     else:
         print(f"[sl_pretrain] meilleur checkpoint conservé -> {args.output} "
               f"(val_acc_discard={best_val:.4f})", flush=True)
@@ -657,6 +691,9 @@ def main() -> None:
     p.add_argument('--output', default='checkpoints\\miai_sl\\agent.pt')
     p.add_argument('--cache-dir', default='cache\\miai_sl_fragments')
     p.add_argument('--no-cache', action='store_true')
+    p.add_argument('--init-from', dest='init_from', default=None,
+                   help='checkpoint miai_v1 de départ (reprise SL sans '
+                        'refaire les epochs précédents)')
     p.add_argument('--epochs', type=int, default=3)
     p.add_argument('--batch-games', type=int, default=16)
     p.add_argument('--lr', type=float, default=3e-4)
