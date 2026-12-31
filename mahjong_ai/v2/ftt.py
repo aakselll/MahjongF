@@ -97,14 +97,21 @@ class FieldRecorder:
 
 
 # --------------------------------------------------------------- attention -- #
+_ROPE_INV: dict = {}           # cache (dh, device) -> inv  [fix ringvec v1]
+
+
 def _rope(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
     """RoPE : x (..., T, dh) ; pos indices absolus, 1-D (T,) OU de forme
     broadcastable vers x[..., T] (ex. (B,1,1) pour un pas par ligne).
     Rotation par paires sur la dernière dimension, cos/sin broadcastés sur
     les dims de tête."""
     dh = x.shape[-1]
-    inv = 1.0 / (10000 ** (torch.arange(0, dh, 2, device=x.device,
-                                        dtype=torch.float32) / dh))
+    key = (dh, str(x.device))
+    inv = _ROPE_INV.get(key)
+    if inv is None:
+        inv = 1.0 / (10000 ** (torch.arange(0, dh, 2, device=x.device,
+                                            dtype=torch.float32) / dh))
+        _ROPE_INV[key] = inv
     ang = pos.to(x.device, torch.float32).unsqueeze(-1) * inv
     cos, sin = ang.cos(), ang.sin()
     x1, x2 = x[..., 0::2], x[..., 1::2]
@@ -344,7 +351,15 @@ class FTTPolicy(nn.Module):
         Écriture du k/v courant AVANT l'attention : le slot réécrit
         (t % W) ne peut contenir qu'un pos périmé (rel >= W) ou la
         sentinelle — l'ensemble des clés attendues reste identique à
-        step(). Renvoie {'discard' (Breq,34), 'calls' (Breq,4)}."""
+        step(). Renvoie {'discard' (Breq,34), 'calls' (Breq,4)}.
+
+        [fix ringvec v1] version vectorisée : les boucles par champ (11
+        écritures + 11 attentions par couche) sont remplacées par UNE
+        écriture d'anneau et UNE attention einsum tous champs confondus
+        par couche ; pos/masque de fenêtre calculés une fois par pas.
+        Mathématiquement identique (test_ftt_ring.py : PASS) — environ
+        10x moins de lancements de kernels, ce qui domine le coût d'un
+        pas batché sur GPU Windows."""
         B = tokens.shape[0]
         dh = self.cfg.d // self.cfg.heads
         e = self.emb(tokens) * slot_mask.unsqueeze(-1)
@@ -353,34 +368,33 @@ class FTTPolicy(nn.Module):
         x = x + self.field_emb(pos_ids).view(1, K_FIELDS, -1)
         W = self.cfg.window
         slot_cur = (t_rows % W)                       # (Breq,)
+        ring = self._ring
+        # pos écrit UNE fois pour toutes les couches : le masque de
+        # fenêtre (rel < 0 | rel >= W) est identique d'une couche à
+        # l'autre ; les écritures k/v ne consultent jamais pos.
+        ring['pos'][rows, slot_cur] = t_rows
+        rel = t_full.view(B, 1) - ring['pos']         # (B,W)
+        bad = ((rel < 0) | (rel >= W)).view(1, B, 1, -1)   # (1,B,1,W)
         for li, blk in enumerate(self.blocks):
             h = blk.n1(x).unsqueeze(1)                # (B,1,K,d)
             q, k, v = blk.att_t.qkv(h).chunk(3, dim=-1)
             q_s = blk.att_t._split(q)                 # (B,K,h,1,dh)
             k_s = blk.att_t._split(k)
             v_s = blk.att_t._split(v)
-            # 1. écriture anneau : k rope par ligne, v brut, pos = t
+            # 1. écriture anneau vectorisée : (Breq,K,h,dh) d'un coup
+            #    (indexation avancée dims 1,3 -> résultat (Breq,K,h,dh))
             kc = _rope(k_s[:, :, :, 0, :], t_full.view(B, 1, 1))  # (B,K,h,dh)
-            ring = self._ring
-            for kk in range(K_FIELDS):
-                ring['k'][li, kk][rows, :, slot_cur] = kc[:, kk][rows]
-                ring['v'][li, kk][rows, :, slot_cur] = \
-                    v_s[:, kk, :, 0, :][rows]
-            ring['pos'][rows, slot_cur] = t_rows
-            # 2. attention q sur l'anneau (courant inclus)
-            qk = _rope(q_s[:, :, :, 0, :], t_full.view(B, 1, 1))
-            for kk in range(K_FIELDS):
-                ck = ring['k'][li, kk]                # (B,h,W,dh) déjà rope
-                cv = ring['v'][li, kk]
-                rel = t_full.view(B, 1) - ring['pos']       # (B,W)
-                att = (qk[:, kk].unsqueeze(-2) @ ck.transpose(-2, -1)) \
-                    / math.sqrt(dh)                   # (B,h,1,W)
-                att = att.masked_fill(
-                    ((rel < 0) | (rel >= W)).view(B, 1, 1, -1), -1e4)
-                att = att.softmax(-1)
-                y = (att @ cv).squeeze(-2)            # (B,h,dh)
-                y = y.reshape(B, -1)                  # (B,d), ordre h-major
-                x[:, kk] = x[:, kk] + blk.att_t.out(y)
+            ring['k'][li][:, rows, :, slot_cur] = kc[rows]
+            ring['v'][li][:, rows, :, slot_cur] = v_s[rows, :, :, 0, :]
+            # 2. attention q sur l'anneau, TOUS les champs d'un coup :
+            #    att[k,b,h,w] = q[b,k,h]·k_ring[k,b,h,w] / sqrt(dh)
+            qk = _rope(q_s[:, :, :, 0, :], t_full.view(B, 1, 1))  # (B,K,h,dh)
+            att = torch.einsum('bkhd,kbhwd->kbhw', qk, ring['k'][li]) \
+                / math.sqrt(dh)                       # (K,B,h,W)
+            att = att.masked_fill(bad, -1e4).softmax(-1)
+            y = torch.einsum('kbhw,kbhwd->bkhd', att, ring['v'][li])
+            # (B,K,h,dh) -> (B,K,d) ordre h-major, out partagé entre champs
+            x = x + blk.att_t.out(y.reshape(B, K_FIELDS, -1))
             x = x + blk.att_f(blk.n2(x.unsqueeze(1))).squeeze(1)
             x = x + blk.ffn(blk.n3(x.unsqueeze(1))).squeeze(1)
         x = self.norm(x)[rows]                        # (Breq,K,d)

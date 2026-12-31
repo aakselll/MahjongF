@@ -16,7 +16,11 @@ Boucle par itération (marvel exact) :
      échantillonnées du replay ; cibles Q_lambda (Huber 10) optimisées,
      Q_td1 journalisé ;
   6. fusion EMA (beta 0.999) pour évaluation/export ;
-  7. schedules : min(stable/iter)^power sur lr/clip/reg (défauts marvel).
+  7. schedules : min(stable/iter)^power sur lr/clip/reg (défauts marvel) ;
+  8. ÉVAL 2v2 : EMA vs politique figée (--eval-vs, défaut = --init-agent)
+     aux sièges réels alternés (0,1)/(2,3) ; rank_ema < 2.500 = progrès
+     mesurable (le self-play 4 sièges identiques reste à 2.500 par
+     construction, il ne mesure rien).
 
 Usage (PowerShell, depuis D:\\MahjongF) :
 
@@ -124,7 +128,7 @@ class VRPOTrainer:
                  init_critic=None, resume: bool = True, device: str = 'auto',
                  horizon: int = 48, log_every: int = 1, micro_batch: int = 0,
                  replay_device: str | None = None, use_amp: bool = True,
-                 timings: bool = True):
+                 timings: bool = True, eval_vs: str | None = None):
         self.cfg = cfg
         self.out_dir = out_dir
         self.horizon = int(horizon)
@@ -153,6 +157,21 @@ class VRPOTrainer:
             if 'critic' in ck:
                 self.critic.net.load_state_dict(ck['critic'], strict=True)
                 print(f"[miai] critiqueur initialisé depuis {init_critic}")
+
+        # ---------- éval 2v2 (progrès mesurable) ----------
+        # Défaut : la politique adverse = l'ancre SL (--init-agent). Le
+        # rank EMA (2 sièges réels alternés vs 2 sièges de la référence)
+        # descend sous 2.500 si l'agent progresse ; le self-play 4 sièges
+        # identiques reste structurallement à 2.500 quel que soit le niveau.
+        if eval_vs is None or eval_vs == 'auto':
+            eval_vs = init_agent
+        elif eval_vs in ('', 'off', 'none'):
+            eval_vs = None
+        self.eval_vs = eval_vs
+        if self.eval_vs:
+            ref = os.path.basename(self.eval_vs.replace('\\', '/'))
+            print(f"[miai] eval 2v2 : EMA vs {ref} "
+                  "(rank_ema < 2.500 = progrès)")
 
         self.agent_ema.load_grid_state(self.agent.state_dict_grid())
         for p in self.agent_ema.parameters():
@@ -506,6 +525,11 @@ class VRPOTrainer:
     def _evaluate(self, n_games: int) -> None:
         path = os.path.join(self.out_dir, 'eval_policy.pt')
         save_checkpoint(path, cfg=self.cfg, agent=self.agent_ema)
+        opp = self.eval_vs
+        if opp is not None and not os.path.exists(opp):
+            print(f"[miai] eval 2v2 : opposant introuvable ({opp}) -> "
+                  "self-play seule")
+            self.eval_vs = opp = None
         _, summaries = rollout_games(
             path, n_games,
             workers=max(2, min(4, self.cfg.workers or 4)),
@@ -513,13 +537,35 @@ class VRPOTrainer:
             temperature=1e-6, horizon=self.horizon,
             reward_mode='round', payment_scale=0.0,
             uma=self.cfg.uma, uma_scale=0.0,
-            infer_device=self.device)
-        ranks = np.array([s['mean_rank'] for s in summaries])
-        scores = np.array([np.mean(s['scores']) / 1000.0 for s in summaries])
-        print(f"[EVAL {self.iteration:5d}] mean_rank={ranks.mean():.3f} "
-              f"mean_score={scores.mean():+.1f}k "
-              f"dist={np.bincount(np.concatenate([s['ranks'] for s in summaries]), minlength=5)[1:5].tolist()}",
-              flush=True)
+            infer_device=self.device, opponent_path=opp)
+        if opp is None:
+            # self-play 4 sièges identiques : mean_rank = 2.500 et
+            # mean_score = 0 STRUCTURELLEMENT (somme des rangs = 10 par
+            # partie, somme des scores = 0) — smoke test uniquement.
+            ranks = np.array([s['mean_rank'] for s in summaries])
+            scores = np.array([np.mean(s['scores']) / 1000.0
+                               for s in summaries])
+            print(f"[EVAL {self.iteration:5d}] mean_rank={ranks.mean():.3f} "
+                  f"mean_score={scores.mean():+.1f}k "
+                  f"dist={np.bincount(np.concatenate([s['ranks'] for s in summaries]), minlength=5)[1:5].tolist()}",
+                  flush=True)
+            return
+        # 2v2 : rangs/points des sièges de la politique EMA uniquement.
+        # Convention collector : partie game_id paire -> sièges réels
+        # (0,1) = EMA ; impaire -> (2,3) = EMA. rank 1 = meilleur.
+        ema_r, ema_s = [], []
+        for s in summaries:
+            a = (0, 1) if s['game_id'] % 2 == 0 else (2, 3)
+            ema_r.extend(int(s['ranks'][i]) for i in a)
+            ema_s.extend(float(s['scores'][i]) for i in a)
+        ema_r = np.array(ema_r)
+        ema_s = np.array(ema_s) / 1000.0
+        dist = np.bincount(ema_r, minlength=5)[1:5].tolist()
+        ref = os.path.basename(opp.replace('\\', '/'))
+        print(f"[EVAL {self.iteration:5d}] 2v2 vs {ref}: "
+              f"rank_ema={ema_r.mean():.3f} "
+              f"score_ema={ema_s.mean():+.2f}k dist_ema={dist} "
+              f"({len(summaries)} parties)", flush=True)
 
 
 # -------------------------------------------------------------------- CLI -- #
@@ -585,6 +631,10 @@ def main() -> None:
     p.add_argument('--eval-games', dest='eval_games', type=int, default=None)
     p.add_argument('--eval-interval', dest='eval_interval', type=int,
                    default=None)
+    p.add_argument('--eval-vs', dest='eval_vs', default=None,
+                   help="politique adverse figée pour l'éval 2v2 — défaut : "
+                        "--init-agent (l'ancre SL) ; 'off' pour garder le "
+                        "self-play seul (rank 2.500 structurel, sans signal)")
     p.add_argument('--checkpoint-interval', dest='checkpoint_interval',
                    type=int, default=None)
     p.add_argument('--temperature', type=float, default=None)
@@ -602,7 +652,8 @@ def main() -> None:
                           micro_batch=args.micro_batch,
                           replay_device=args.replay_device,
                           use_amp=args.use_amp,
-                          timings=args.timings)
+                          timings=args.timings,
+                          eval_vs=args.eval_vs)
     with open(os.path.join(args.out_dir, 'config.json'), 'w',
               encoding='utf-8') as f:
         json.dump({k: (list(v) if isinstance(v, tuple) else v)

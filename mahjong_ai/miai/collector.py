@@ -28,6 +28,16 @@ Décisions :
 Le mapping sièges du moteur (interne vs réel, dealer en rotation) est
 géré explicitement : tout l'espace de tokens est INTERNE (cohérent),
 les paiements/scores sont convertis.
+
+ÉVALUATION VS RÉFÉRENCE (opponent_path) : si un chemin d'opposant est
+fourni à rollout_games, chaque partie oppose la politique principale aux
+sièges RÉELS (0,1) pour game_id pair, (2,3) pour game_id impair —
+l'identité de politique suit le joueur RÉEL (le mapping interne->réel
+tourne à chaque manche, un seat interne ne désigne pas le même joueur
+d'une manche à l'autre). L'équilibre dealer/rebuts est assuré par
+l'alternance paire/impaire. En mode serveur, deux agents batchés cohabitent
+(ROUTAGE par seat_real transmis dans la requête). Sans opponent_path,
+comportement self-play historique STRICTEMENT inchangé.
 """
 from __future__ import annotations
 
@@ -50,14 +60,19 @@ _HORIZON = 48        # décisions max d'un siège dans une manche
 
 
 # ------------------------------------------------------------------ worker -- #
-_W = {'agent': None, 'cfg': None}
+_W = {'agent': None, 'cfg': None, 'opp': None}
 
 
-def _worker_init(policy_path: str, device: str = 'cpu') -> None:
+def _worker_init(policy_path: str, device: str = 'cpu',
+                 opponent_path: str | None = None) -> None:
     torch.set_num_threads(1)
     cfg, agent, _ = load_agent_checkpoint(policy_path, device=device)
     agent.eval()
-    _W['agent'], _W['cfg'] = agent, cfg
+    _W['agent'], _W['cfg'], _W['opp'] = agent, cfg, None
+    if opponent_path:
+        _c, ag, _x = load_agent_checkpoint(opponent_path, device=device)
+        ag.eval()
+        _W['opp'] = ag
 
 
 def _masked_sample(logits: np.ndarray, mask: np.ndarray,
@@ -92,15 +107,30 @@ def _action_space(at: int, logits_d: np.ndarray, logits_c: np.ndarray):
 
 # ------------------------------------------------- adaptateurs de politique -- #
 class _LocalPolicy:
-    """Forwards un pas à la pas sur la copie CPU du worker (mode local)."""
+    """Forwards un pas à la pas sur les copies CPU du worker (mode local).
+    Avec un opposant chargé (_W['opp']), route par siège RÉEL selon la
+    partition a_seats de la partie en cours."""
 
-    def new_game(self) -> None:
+    def __init__(self) -> None:
+        self.a_seats = (0, 1)
+
+    def new_game(self, a_seats=None) -> None:
+        self.a_seats = tuple(a_seats) if a_seats is not None else (0, 1)
         _W['agent'].init_rollout(n_seats=4, device='cpu')
+        if _W.get('opp') is not None:
+            _W['opp'].init_rollout(n_seats=4, device='cpu')
 
     def reset_round(self) -> None:
         _W['agent'].reset_rollout()
+        if _W.get('opp') is not None:
+            _W['opp'].reset_rollout()
 
-    def step(self, seat: int, tokens: np.ndarray, mask: np.ndarray):
+    def step(self, seat: int, tokens: np.ndarray, mask: np.ndarray,
+             seat_real: int | None = None):
+        opp = _W.get('opp')
+        if opp is not None and seat_real is not None \
+                and int(seat_real) not in self.a_seats:
+            return opp.step_seat(seat, tokens, mask)
         return _W['agent'].step_seat(seat, tokens, mask)
 
 
@@ -109,16 +139,22 @@ class _RpcPolicy:
 
     def __init__(self, wi: int, req_q, rep_q):
         self.wi, self.req_q, self.rep_q = wi, req_q, rep_q
+        self.a_seats = (0, 1)
 
-    def new_game(self) -> None:
+    def new_game(self, a_seats=None) -> None:
+        self.a_seats = tuple(a_seats) if a_seats is not None else (0, 1)
         self.req_q.put({'cmd': 'new_game', 'wi': self.wi,
-                        'rows': [4 * self.wi + s for s in range(4)]})
+                        'rows': [4 * self.wi + s for s in range(4)],
+                        'a_seats': self.a_seats})
 
     def reset_round(self) -> None:
         self.req_q.put({'cmd': 'reset', 'wi': self.wi})
 
-    def step(self, seat: int, tokens: np.ndarray, mask: np.ndarray):
+    def step(self, seat: int, tokens: np.ndarray, mask: np.ndarray,
+             seat_real: int | None = None):
         self.req_q.put({'wi': self.wi, 'seat': int(seat),
+                        'seat_real': (None if seat_real is None
+                                      else int(seat_real)),
                         'tokens': tokens, 'mask': mask})
         return self.rep_q.get()
 
@@ -127,23 +163,29 @@ def play_games(n_games: int, *, seed: int = 0, temperature: float = 1.0,
                horizon: int = _HORIZON, reward_mode: str = 'round',
                payment_scale: float = 1.0, uma=(0.045, 0.015, -0.015,
                                                 -0.045),
-               uma_scale: float = 1.0) -> tuple[list[dict], list[dict]]:
+               uma_scale: float = 1.0,
+               first_game_id: int = 0) -> tuple[list[dict], list[dict]]:
     """Joue des parties self-play en local (copie CPU de la politique)
-    -> (fragments, résumés de partie)."""
+    -> (fragments, résumés de partie). first_game_id : décalage global
+    des game_id (alterne la partition EMA/opposant entre workers en mode
+    2v2)."""
     return _play_games(n_games, seed=seed, temperature=temperature,
                        horizon=horizon, reward_mode=reward_mode,
                        payment_scale=payment_scale, uma=uma,
-                       uma_scale=uma_scale, policy=_LocalPolicy())
+                       uma_scale=uma_scale, first_game_id=first_game_id,
+                       policy=_LocalPolicy())
 
 
 def _play_games(n_games: int, *, seed: int, temperature: float,
                 horizon: int, reward_mode: str, payment_scale: float,
-                uma, uma_scale: float, policy
+                uma, uma_scale: float, policy, first_game_id: int = 0
                 ) -> tuple[list[dict], list[dict]]:
     """Boucle de jeu commune (identique local/serveur) -> (fragments,
     résumés). Un fragment = {tokens, slot_mask, head_ids, avail_weights,
     avail_probs, action_taken, rewards, player_ids, num_steps, game_id,
-    round_no, seat}."""
+    round_no, seat}. game_id est GLOBAL (first_game_id + gi) : en mode
+    2v2, la politique principale occupe les sièges réels (0,1) des
+    parties paires et (2,3) des impaires."""
     rng = np.random.default_rng(seed)
     uma = np.asarray(uma, dtype=np.float32)
 
@@ -151,11 +193,13 @@ def _play_games(n_games: int, *, seed: int, temperature: float,
     summaries: list[dict] = []
 
     for gi in range(n_games):
+        g_global = first_game_id + gi
+        a_seats = (0, 1) if g_global % 2 == 0 else (2, 3)
         from mahjong_ai.training.game_env import GameEnv, PredictorHolder
         g = GameEnv(seed=int(rng.integers(0, 2 ** 31 - 1)),
                     predictor_holder=PredictorHolder(), game_log_buffer=None,
                     n_rounds=4, game_format='tonpuu', compute_lookahead=False)
-        policy.new_game()
+        policy.new_game(a_seats=a_seats)
         game_frags: list[dict] = []
         round_no = 0
         game_done = False
@@ -192,7 +236,8 @@ def _play_games(n_games: int, *, seed: int, temperature: float,
                 tokens_step, mask_step = rec.last_step()
 
                 logits_d, logits_c = policy.step(seat, tokens_step,
-                                                 mask_step)
+                                                 mask_step,
+                                                 seat_real=seat_real)
                 cand_logits, head_id, n_cand = _action_space(
                     at, logits_d, logits_c)
                 req_mask = np.asarray(req['mask'], dtype=np.float32).reshape(-1)
@@ -249,7 +294,7 @@ def _play_games(n_games: int, *, seed: int, temperature: float,
                         'rewards': rewards,
                         'player_ids': np.full(n, s, np.int8),
                         'num_steps': n,
-                        'game_id': gi, 'round_no': round_no, 'seat': s,
+                        'game_id': g_global, 'round_no': round_no, 'seat': s,
                     })
             game_done = bool(res.get('game_done', False))
             if not game_done:
@@ -272,7 +317,8 @@ def _play_games(n_games: int, *, seed: int, temperature: float,
         fragments.extend(game_frags)
 
         scores = [float(x) for x in g.game_scores]
-        summaries.append({'game_id': gi, 'ranks': [int(r) for r in ranks],
+        summaries.append({'game_id': g_global,
+                          'ranks': [int(r) for r in ranks],
                           'scores': scores,
                           'end_reason': g.end_reason,
                           'rounds': round_no,
@@ -287,7 +333,7 @@ def _play_games(n_games: int, *, seed: int, temperature: float,
 
 def _worker_engine(wid: int, n_games: int, *, seed: int, temperature: float,
                    horizon: int, reward_mode: str, payment_scale: float,
-                   uma, uma_scale: float
+                   uma, uma_scale: float, first_game_id: int = 0
                    ) -> tuple[list[dict], list[dict]]:
     """Point d'entrée du worker en mode serveur : moteur + tokens UNIQUEMENT
     (aucun modèle chargé) ; décisions via requêtes/réponses. Les queues
@@ -295,7 +341,7 @@ def _worker_engine(wid: int, n_games: int, *, seed: int, temperature: float,
     return _play_games(n_games, seed=seed, temperature=temperature,
                        horizon=horizon, reward_mode=reward_mode,
                        payment_scale=payment_scale, uma=uma,
-                       uma_scale=uma_scale,
+                       uma_scale=uma_scale, first_game_id=first_game_id,
                        policy=_RpcPolicy(wid, _WQ['req_q'],
                                          _WQ['rep_qs'][wid]))
 
@@ -338,21 +384,23 @@ def shutdown_pool() -> None:
 
 
 # ---------------------------------------------------------- serveur batché -- #
-_SERVER: dict = {'agent': None, 'path': None, 'mtime': None, 'device': None}
+_SERVERS: dict = {}       # policy_path -> {'agent', 'mtime', 'device'}
 
 
 def _get_server_agent(policy_path: str, device, n_seats: int):
-    """Agent batché du serveur (rechargé si le fichier de politique
-    change) ; cache anneau réinitialisé à chaque rollout."""
+    """Agent batché du serveur, mis en cache PAR CHEMIN (rechargé si le
+    fichier change) ; cache anneau réinitialisé à chaque rollout. Le
+    registre permet à deux politiques (principale + opposant d'éval)
+    de cohabiter sur le GPU."""
     dev = str(device)
     mtime = os.path.getmtime(policy_path)
-    if (_SERVER['agent'] is None or _SERVER['path'] != policy_path
-            or _SERVER['mtime'] != mtime or _SERVER['device'] != dev):
+    ent = _SERVERS.get(policy_path)
+    if ent is None or ent['mtime'] != mtime or ent['device'] != dev:
         cfg, agent, _ = load_agent_checkpoint(policy_path, device=dev)
         agent.eval()
-        _SERVER.update(agent=agent, path=policy_path, mtime=mtime,
-                       device=dev)
-    agent = _SERVER['agent']
+        ent = {'agent': agent, 'mtime': mtime, 'device': dev}
+        _SERVERS[policy_path] = ent
+    agent = ent['agent']
     agent.init_rollout_batch(n_seats, device=dev)
     return agent
 
@@ -360,16 +408,23 @@ def _get_server_agent(policy_path: str, device, n_seats: int):
 def _rollout_server(policy_path: str, n_games: int, *, workers: int,
                     seed: int, temperature: float, horizon: int,
                     reward_mode: str, payment_scale: float, uma,
-                    uma_scale: float, infer_device
+                    uma_scale: float, infer_device,
+                    opponent_path: str | None = None
                     ) -> tuple[list[dict], list[dict]]:
     """Collecte en mode serveur : workers moteur-seul + forwards batchés
-    GPU dans le processus principal (cache anneau, cf. ftt.step_ring)."""
+    GPU dans le processus principal (cache anneau, cf. ftt.step_ring).
+    Avec opponent_path : évaluation 2v2 — la politique principale joue les
+    sièges réels (0,1) des parties paires, (2,3) des impaires ; l'opposant
+    joue les autres. Le routage se fait par seat_real (l'identité joueur
+    réel est stable d'une manche à l'autre, contrairement au seat interne)."""
     workers = max(1, min(int(workers), n_games))
     per = max(1, n_games // workers)
     counts = [per] * workers
     counts[0] += n_games - per * workers
     pool, req_q, rep_qs = _get_pool(workers)
     agent = _get_server_agent(policy_path, infer_device, 4 * workers)
+    opp = (_get_server_agent(opponent_path, infer_device, 4 * workers)
+           if opponent_path else None)
 
     tasks = [pool.apply_async(
         _worker_engine,
@@ -377,9 +432,11 @@ def _rollout_server(policy_path: str, n_games: int, *, workers: int,
         kwds=dict(seed=seed + 1000 * w, temperature=temperature,
                   horizon=horizon, reward_mode=reward_mode,
                   payment_scale=payment_scale, uma=tuple(uma),
-                  uma_scale=uma_scale))
+                  uma_scale=uma_scale,
+                  first_game_id=sum(counts[:w])))
         for w in range(workers)]
 
+    assign: dict = {}        # wi -> sièges réels de la politique principale
     stats = {'dec': 0, 'steps': 0, 'fwd': 0.0}
     while not all(t.ready() for t in tasks):
         try:
@@ -399,22 +456,45 @@ def _rollout_server(policy_path: str, n_games: int, *, workers: int,
         for it in items:
             cmd = it.get('cmd')
             if cmd == 'new_game':
+                assign[it['wi']] = tuple(it.get('a_seats') or (0, 1))
                 agent.reset_rollout_batch(seats=it['rows'])
+                if opp is not None:
+                    opp.reset_rollout_batch(seats=it['rows'])
             elif cmd == 'reset':
-                agent.reset_rollout_batch(
-                    seats=[4 * it['wi'] + s for s in range(4)])
+                seats = [4 * it['wi'] + s for s in range(4)]
+                agent.reset_rollout_batch(seats=seats)
+                if opp is not None:
+                    opp.reset_rollout_batch(seats=seats)
         decs = [it for it in items if not it.get('cmd')]
         if not decs:
             continue
-        reqs = [(4 * d['wi'] + int(d['seat']), d['tokens'], d['mask'])
-                for d in decs]
         t0 = time.perf_counter()
-        outs = agent.step_batch(reqs)
+        if opp is None:
+            reqs = [(4 * d['wi'] + int(d['seat']), d['tokens'], d['mask'])
+                    for d in decs]
+            outs = agent.step_batch(reqs)
+        else:
+            # routage 2v2 par siège réel ; un seat_real manquant (impossible
+            # avec des workers à jour) repasse sur la politique principale
+            outs: list = [None] * len(decs)
+            for use_main, ag in ((True, agent), (False, opp)):
+                grp, pos = [], []
+                for i, d in enumerate(decs):
+                    sr = d.get('seat_real')
+                    main = (sr is None or int(sr)
+                            in assign.get(d['wi'], (0, 1)))
+                    if main == use_main:
+                        grp.append((4 * d['wi'] + int(d['seat']),
+                                    d['tokens'], d['mask']))
+                        pos.append(i)
+                if grp:
+                    for i, out in zip(pos, ag.step_batch(grp)):
+                        outs[i] = out
         stats['fwd'] += time.perf_counter() - t0
         stats['steps'] += 1
         stats['dec'] += len(decs)
-        for d, (ld, lc) in zip(decs, outs):
-            rep_qs[d['wi']].put((ld, lc))
+        for d, out in zip(decs, outs):
+            rep_qs[d['wi']].put(out)
 
     fragments: list[dict] = []
     summaries: list[dict] = []
@@ -426,15 +506,21 @@ def _rollout_server(policy_path: str, n_games: int, *, workers: int,
         print(f"[miai] serveur: {stats['dec']} décisions / "
               f"{stats['steps']} pas batchés "
               f"(moy {stats['dec'] / stats['steps']:.1f}/pas), "
-              f"forward {stats['fwd']:.1f}s", flush=True)
+              f"forward {stats['fwd']:.1f}s"
+              + (" [eval 2v2]" if opp is not None else ""), flush=True)
     return fragments, summaries
 
 
 def rollout_games(policy_path: str, n_games: int, *, workers: int, seed: int,
                   temperature: float, horizon: int, reward_mode: str,
                   payment_scale: float, uma, uma_scale: float,
-                  infer_device=None) -> tuple[list[dict], list[dict]]:
+                  infer_device=None, opponent_path: str | None = None
+                  ) -> tuple[list[dict], list[dict]]:
     """Rollout parallèle.
+
+    opponent_path : chemin d'une politique adverse figée -> évaluation 2v2
+    (principale aux sièges réels (0,1) des parties paires, (2,3) des
+    impaires). None = self-play historique, comportement inchangé.
 
     Mode serveur si workers>1 ET infer_device CUDA : pool persistant de
     workers moteur-seul + forwards batchés GPU (cache anneau). Sinon mode
@@ -451,9 +537,10 @@ def rollout_games(policy_path: str, n_games: int, *, workers: int, seed: int,
                                horizon=horizon, reward_mode=reward_mode,
                                payment_scale=payment_scale, uma=uma,
                                uma_scale=uma_scale,
-                               infer_device=torch.device(infer_device))
+                               infer_device=torch.device(infer_device),
+                               opponent_path=opponent_path)
     if workers <= 1:
-        _worker_init(policy_path)
+        _worker_init(policy_path, 'cpu', opponent_path)
         return play_games(n_games, seed=seed, temperature=temperature,
                           horizon=horizon, reward_mode=reward_mode,
                           payment_scale=payment_scale, uma=uma,
@@ -467,12 +554,13 @@ def rollout_games(policy_path: str, n_games: int, *, workers: int, seed: int,
     # Pool respawn des workers en boucle).
     with mp.get_context('spawn').Pool(
             processes=workers, initializer=_worker_init,
-            initargs=(policy_path, 'cpu')) as pool:
+            initargs=(policy_path, 'cpu', opponent_path)) as pool:
         jobs = [pool.apply_async(play_games, kwds=dict(
             n_games=c, seed=seed + 1000 * w, temperature=temperature,
             horizon=horizon, reward_mode=reward_mode,
             payment_scale=payment_scale, uma=tuple(uma),
-            uma_scale=uma_scale)) for w, c in enumerate(counts)]
+            uma_scale=uma_scale, first_game_id=sum(counts[:w])))
+            for w, c in enumerate(counts)]
         fragments: list[dict] = []
         summaries: list[dict] = []
         for j in jobs:
