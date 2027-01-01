@@ -271,8 +271,15 @@ def _play_games(n_games: int, *, seed: int, temperature: float,
                 break                       # garde anti-boucle
             pay = np.zeros(N_PLAYERS, np.float32)
             raw = res.get('raw_round_rewards', {}) or {}
-            for p in range(4):
-                pay[p] = float(raw.get(p, 0.0)) * payment_scale
+            # [FIX SEAT MAP] raw_round_rewards est indexé par joueur RÉEL
+            # (game_env traduit final_rewards — internes — via mapping).
+            # L'espace joueur des fragments et du GAE est INTERNE : le
+            # siège interne i est occupé ce round par le joueur réel
+            # mapping[i]. Sans conversion, 3 manches sur 4 (dealer_seat
+            # ≠ 0) attribuent à chaque décideur le paiement d'un AUTRE
+            # joueur (décalage cyclique = dealer_seat).
+            for i in range(4):
+                pay[i] = float(raw.get(mapping[i], 0.0)) * payment_scale
             if reward_mode == 'place':
                 pay[:] = 0.0
             for s in range(4):
@@ -304,9 +311,12 @@ def _play_games(n_games: int, *, seed: int, temperature: float,
         # ---- fin de partie : uma de placement sur la DERNIÈRE manche ----
         ranks = g._current_ranks()
         if game_frags:
+            # [FIX SEAT MAP] uma converti réel -> interne avec le mapping
+            # de la DERNIÈRE manche (celui de la boucle while ci-dessus :
+            # l'uma est ajouté aux fragments de cette dernière manche).
             uma_vec = np.zeros(N_PLAYERS, np.float32)
-            for p in range(4):
-                uma_vec[p] = uma[ranks[p] - 1] * uma_scale
+            for i in range(4):
+                uma_vec[i] = uma[ranks[mapping[i]] - 1] * uma_scale
             last_by_seat = {}
             for fr in game_frags:
                 if reward_mode == 'place':

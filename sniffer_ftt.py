@@ -78,7 +78,7 @@ from mahjong_ai.sniffer_suphx import (
 from mahjong_ai.miai.fields import SeatRecorder
 from mahjong_ai.miai.model import load_agent_checkpoint
 
-AGENT_PATH = os.environ.get("FTTS_AGENT", "checkpoints\\miai_sl\\agent.pt")
+AGENT_PATH = os.environ.get("FTTS_AGENT", "checkpoints\\miai_vrpo2\\agent.pt")
 DEVICE = os.environ.get("FTTS_DEVICE", "cpu")
 
 
